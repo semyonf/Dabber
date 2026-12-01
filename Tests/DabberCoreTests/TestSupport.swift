@@ -16,6 +16,23 @@ func pushSlot(_ ring: RingBuffer, bytes: [UInt8], sampleTime: Double, hostNanos:
     }
 }
 
+/// One IOProc call with a buffer of each given size, as a device with several input streams delivers it.
+func pushBuffers(_ ring: RingBuffer, sizes: [Int], sampleTime: Double, hostNanos: UInt64) {
+    let list = AudioBufferList.allocate(maximumBuffers: sizes.count)
+    defer { free(list.unsafeMutablePointer) }
+    let storage = sizes.map { UnsafeMutableRawPointer.allocate(byteCount: $0, alignment: 16) }
+    defer { storage.forEach { $0.deallocate() } }
+    for (i, size) in sizes.enumerated() {
+        storage[i].initializeMemory(as: UInt8.self, repeating: 0, count: size)
+        list[i] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(size), mData: storage[i])
+    }
+    var ts = AudioTimeStamp()
+    ts.mSampleTime = sampleTime
+    ts.mHostTime = AudioConvertNanosToHostTime(hostNanos)
+    ts.mFlags = [.sampleTimeValid, .hostTimeValid]
+    withUnsafePointer(to: &ts) { ring.push(UnsafePointer(list.unsafePointer), $0) }
+}
+
 func pushSlot(_ ring: RingBuffer, samples: [Int16], sampleTime: Double, hostNanos: UInt64) {
     var bytes = [UInt8](repeating: 0, count: samples.count * 2)
     bytes.withUnsafeMutableBytes { raw in

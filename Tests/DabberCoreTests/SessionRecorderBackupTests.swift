@@ -45,6 +45,7 @@ private final class StubSource: CaptureSource, @unchecked Sendable {
         }
         if calls.absent.contains(writer.baseName) { return set(.waitingForDevice) }
         try writer.openSegment(format: int16Mono(rate: 48_000), reason: "start")
+        pushSlot(ring, samples: tone(frames: 480, rate: 48_000), sampleTime: 0, hostNanos: HostClock.nowNanos())
         set(.running)
         calls.add("started \(writer.baseName)")
     }
@@ -130,6 +131,26 @@ private func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
         #expect(calls.all.filter { $0 == "start \(backupBase)" }.count == 1)
         #expect(calls.all.contains("stop \(backupBase)"))
         #expect(try SessionManifest.load(from: dir).sources[2].segments.count == 1)
+    }
+
+    @Test func switchingToTheBackupAndBackLeavesAMarkNamingBothMics() throws {
+        let calls = Calls()
+        let r = try recorder(calls)
+        let dir = try r.start(specs: [mac, airpods], backup: builtIn, at: t0)
+        let ap = calls["mic - AirPods"]!
+        ap.set(.waitingForDevice)
+        _ = r.status(at: at(10))
+        #expect(waitUntil { calls[backupBase]?.status == .running })
+        ap.set(.running)
+        _ = r.status(at: at(20))
+        #expect(r.status(at: at(23)).backup == .off)
+        let expected = [
+            Mark(id: 1, offsetNanos: 10_000_000_000, text: "AirPods → MacBook Air Microphone (backup)"),
+            Mark(id: 2, offsetNanos: 20_000_000_000, text: "MacBook Air Microphone (backup) → AirPods"),
+        ]
+        #expect(r.status(at: at(23)).marks == expected)
+        #expect(try SessionManifest.load(from: dir).marks == expected)
+        _ = r.stop()
     }
 
     @Test func theBackupPausesOnlyAfterTheMicsHaveRunForAWhile() throws {
@@ -508,7 +529,10 @@ private func deviceRecorder(_ devices: Devices) throws -> SessionRecorder {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("srd-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let hooks = CaptureHooks(
-        startIO: { _, _ in {} },
+        startIO: { _, ring in
+            pushSlot(ring, samples: tone(frames: 480, rate: 48_000), sampleTime: 0, hostNanos: HostClock.nowNanos())
+            return {}
+        },
         watch: { objects, handler in
             if objects.contains(where: { $0.0 == systemObject }) { devices.systemHandlers.withLock { $0.append(handler) } }
             return {}

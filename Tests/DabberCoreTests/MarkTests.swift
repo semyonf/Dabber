@@ -41,6 +41,11 @@ private func manifest() -> SessionManifest {
     #expect(loaded.finalize == nil)
 }
 
+@Test func aMarkSavedBeforeScreenshotsHasNone() throws {
+    let old = #"{"id":1,"offsetNanos":5,"text":"про деньги"}"#
+    #expect(try JSONDecoder().decode(Mark.self, from: Data(old.utf8)) == Mark(id: 1, offsetNanos: 5, text: "про деньги"))
+}
+
 @Test func chaptersStartWithStartThenMarksInTimeOrder() {
     let marks = [
         Mark(id: 1, offsetNanos: 20_000_000_000, text: "про деньги"),

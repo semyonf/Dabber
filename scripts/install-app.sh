@@ -8,7 +8,9 @@ if [ -e "$DEST" ] && [ "$(plutil -extract CFBundleIdentifier raw "$DEST/Contents
   exit 1
 fi
 scripts/build-app.sh
-running() { pgrep -f "$DEST/Contents/MacOS/Dabber" >/dev/null; }
+# Matches the executable path only: `pgrep -f` also matched any shell whose command line mentioned the path.
+# Not `grep -q`: it exits at the first match, ps gets SIGPIPE, and pipefail turns a match into a failure.
+running() { ps -axo comm= | grep -xF "$DEST/Contents/MacOS/Dabber" >/dev/null; }
 if running; then
   # Quitting waits for recordings that are still finishing and their transcripts; it can take minutes.
   osascript -e "ignoring application responses" -e "tell application id \"$ID\" to quit" -e "end ignoring"

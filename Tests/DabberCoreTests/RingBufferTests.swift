@@ -43,3 +43,13 @@ import Testing
     }
     #expect(ring.overruns == 0)
 }
+
+@Test func buffersOfDifferentSizesArriveAsAnEmptySlot() {
+    let ring = RingBuffer(slotCount: 2, slotBytes: 64)
+    pushBuffers(ring, sizes: [8, 4], sampleTime: 7, hostNanos: 0)
+    var seen: [SlotHeader] = []
+    while ring.pop({ h, _ in seen.append(h) }) {}
+    #expect(seen.map(\.bufferCount) == [2])
+    #expect(seen.map(\.bytesPerBuffer) == [0])
+    #expect(seen.map(\.sampleTime) == [7])
+}

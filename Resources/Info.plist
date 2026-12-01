@@ -7,13 +7,13 @@
   <key>CFBundleExecutable</key><string>Dabber</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>DabberCodename</key><string>Screaming Ant</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
+  <key>DabberCodename</key><string>Prancing Slug</string>
   <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Dabber records your microphone.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Dabber records audio played by other apps.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>Dabber names each recording after the calendar event that is on.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Dabber names each recording after the calendar event that is on, and turns its menu bar icon red when a meeting is on and nothing records it.</string>
 </dict>
 </plist>

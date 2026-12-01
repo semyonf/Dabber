@@ -4,6 +4,7 @@ import Foundation
 
 public final class InputDeviceSource: CaptureSource, @unchecked Sendable {
     private let uid: String
+    private var streamCount = 0
 
     public init(spec: SourceSpec, dir: URL, baseName: String) {
         uid = spec.uid ?? ""
@@ -16,6 +17,7 @@ public final class InputDeviceSource: CaptureSource, @unchecked Sendable {
             device, address(kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput),
             filler: AudioObjectID(0))
         guard let stream = streams.first else { throw SourceError.noInputStream(uid) }
+        streamCount = streams.count
         let format = try getValue(
             stream, address(kAudioStreamPropertyVirtualFormat), default: AudioStreamBasicDescription())
         return OpenedDevice(
@@ -24,5 +26,11 @@ public final class InputDeviceSource: CaptureSource, @unchecked Sendable {
     }
 
     override func deviceIsPresent() -> Bool { inputDeviceIsPresent(uid: uid) }
+
+    /// Only the first input stream's format is read, but the IOProc gets the buffers of every stream, so such a
+    /// device always mismatches. See the backlog for what supporting it takes.
+    override func mismatchFailure() -> String {
+        streamCount > 1 ? "input device with \(streamCount) input streams is not supported" : super.mismatchFailure()
+    }
 }
 #endif

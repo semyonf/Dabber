@@ -14,7 +14,13 @@ public final class OutputIOProcRunner: @unchecked Sendable {
             AudioDeviceCreateIOProcIDWithBlock(&procID, device, nil) { _, _, _, output, outputTime in
                 handler(output, outputTime)
             }, "create output ioproc")
-        try check(AudioDeviceStart(device, procID), "start device")
+        do {
+            try check(AudioDeviceStart(device, procID), "start device")
+        } catch {
+            AudioDeviceDestroyIOProcID(device, procID!)
+            procID = nil
+            throw error
+        }
     }
 
     public func stop() {

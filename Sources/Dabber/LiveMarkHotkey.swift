@@ -59,7 +59,7 @@ final class LiveMarkHotkey: MarkHotkey, @unchecked Sendable {
         }
         let time = Double(event.timestamp) / 1e9
         guard let fired = lock.withLock({ detector.handle(key, at: time) ? fire : nil }) else { return }
-        NSSound(named: "Purr")?.play()
+        Task { @MainActor in if AppDelegate.model.canMark { IconFlash.shared.blink() } }
         fired()
     }
 }

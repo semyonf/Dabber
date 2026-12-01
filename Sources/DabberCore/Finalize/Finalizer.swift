@@ -13,9 +13,9 @@ public enum Finalizer {
 
     private struct Track {
         let base: String
+        let kind: SourceKind
         let channels: Int
         let backup: Bool
-        let mic: Bool
         let speaker: String
         let reader: TimelineReader
         let plans: [FinalizePlan]
@@ -25,14 +25,14 @@ public enum Finalizer {
     /// mixed and transcribed: through `micModel` (LocalVQE) when it can open a stream, otherwise through `MicCleaner`.
     @discardableResult
     public static func run(
-        _ dir: URL, speech: SpeechToText? = nil, cleanMics: Bool = false, micModel: MicModel? = nil
+        _ dir: URL, speech: SpeechToText? = nil, voices: SplitVoices? = nil, cleanMics: Bool = false,
+        micModel: MicModel? = nil
     ) throws -> FinalizeReport {
         var manifest = try SessionManifest.load(from: dir)
         let marker = dir.appendingPathComponent(transcribingMarker)
         let unfinished = max(0, (try? String(contentsOf: marker, encoding: .utf8)).flatMap { Int($0) } ?? 0)
         try? FileManager.default.removeItem(at: marker)
         var tracks: [Track] = []
-        var rendered: [String] = []
         var unreadable: [String] = []
         var cafs: [CAFSegment] = []
         for source in manifest.sources {
@@ -51,7 +51,6 @@ public enum Finalizer {
             cafs += files
             let plans = FinalizePlan.make(present, fileFrames: files.map(\.frames))
             let planned = Set(plans.map(\.file))
-            rendered += plans.map(\.file)
             let sources: [any SegmentSource] = zip(present, files).compactMap { record, caf in
                 guard planned.contains(record.file) else { return nil }
                 let plan = plans.first { $0.file == record.file }!
@@ -59,7 +58,7 @@ public enum Finalizer {
             }
             let placements = Timeline.place(plans.map(\.segment), sessionStartNanos: manifest.sessionStartNanos)
             tracks.append(Track(
-                base: source.trackBase, channels: source.channels, backup: source.backup == true, mic: source.kind == .mic,
+                base: source.trackBase, kind: source.kind, channels: source.channels, backup: source.backup == true,
                 speaker: source.kind == .mic ? Transcript.me : Transcript.others,
                 reader: TimelineReader(placements: placements, sources: sources, channels: source.channels),
                 plans: plans))
@@ -68,9 +67,9 @@ public enum Finalizer {
         var slidesError: String?
         let writers = try tracks.map { try AACWriter(url: dir.appendingPathComponent($0.base + ".m4a"), channels: $0.channels) }
         let mix = try AACWriter(url: dir.appendingPathComponent(mixFile), channels: 2)
-        let references = tracks.indices.filter { !tracks[$0].mic && !tracks[$0].reader.placements.isEmpty }
+        let references = tracks.indices.filter { tracks[$0].kind != .mic && !tracks[$0].reader.placements.isEmpty }
         let cleaned = cleanMics
-            ? tracks.indices.filter { tracks[$0].mic && tracks[$0].channels == 1 && !tracks[$0].reader.placements.isEmpty }
+            ? tracks.indices.filter { tracks[$0].kind == .mic && tracks[$0].channels == 1 && !tracks[$0].reader.placements.isEmpty }
             : []
         let lags = try references.isEmpty || cleaned.isEmpty
             ? [:] : echoLags(tracks, mics: cleaned, references: references, total: total)
@@ -87,14 +86,20 @@ public enum Finalizer {
             _ = cleaner.process(mic: first.mic, reference: first.reference)
             return cleaning
         }
+        // Mic tracks with audio placed; each leaves once a sample of its recorded (not cleaned) audio is not zero.
+        var zeroOnly = Set(tracks.indices.filter { tracks[$0].kind == .mic && !tracks[$0].reader.placements.isEmpty })
         var start = 0
         while start < total {
             let range = start..<min(start + chunkFrames, total)
             var pcms = try tracks.indices.map { i in
                 try cleaned.contains(i) ? [] : tracks[i].reader.read(range)
             }
+            for i in zeroOnly where !cleaned.contains(i) && pcms[i].contains(where: { $0 != 0 }) { zeroOnly.remove(i) }
             let outputs = try cleanConcurrently(cleaners, tracks, references: references, range: range)
-            for (cleaning, output) in zip(cleaners, outputs) { pcms[cleaning.track] = output }
+            for (cleaning, output) in zip(cleaners, outputs) {
+                if output.heard { zeroOnly.remove(cleaning.track) }
+                pcms[cleaning.track] = output.cleaned
+            }
             let contributing = zip(tracks, pcms).filter { !$0.0.reader.placements.isEmpty }
             let mono = contributing.filter { $0.0.channels == 1 && !$0.0.backup }.map(\.1)
             let stereo = contributing.filter { $0.0.channels != 1 }.map(\.1)
@@ -107,6 +112,7 @@ public enum Finalizer {
         var cues: [SubtitleCue] = []
         var transcriptError: String?
         var subtitlesError: String?
+        var voicesError: String?
         if total >= Timeline.rate, let speech {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(Transcript.textFile))
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(Transcript.srtFile))
@@ -116,8 +122,9 @@ public enum Finalizer {
                 do {
                     try String(unfinished + 1).write(to: marker, atomically: true, encoding: .utf8)
                     defer { try? FileManager.default.removeItem(at: marker) }
-                    let (lines, failure) = transcribe(tracks, dir: dir, speech: speech)
+                    let (lines, failure, voicesFailure) = transcribe(tracks, dir: dir, speech: speech, voices: voices)
                     transcriptError = failure
+                    voicesError = voicesFailure
                     if !lines.isEmpty {
                         try Transcript.text(lines, marks: manifest.marks)
                             .write(to: dir.appendingPathComponent(Transcript.textFile), atomically: true, encoding: .utf8)
@@ -164,19 +171,34 @@ public enum Finalizer {
         let report = FinalizeReport(
             totalFrames: total, gaps: gaps, driftMillis: drift, resampled: resampled, slidesError: slidesError,
             unreadable: unreadable.isEmpty ? nil : unreadable,
-            transcriptError: transcriptError, subtitlesError: subtitlesError,
+            transcriptError: transcriptError, subtitlesError: subtitlesError, voicesError: voicesError,
             cleanedMics: cleanMics ? cleaned.map { tracks[$0].base } : nil,
             echoDelayMillis: echoDelays.isEmpty ? nil : echoDelays,
-            micCleaner: cleanedWith, micCleanerError: failures.isEmpty ? nil : failures.joined(separator: "; "))
+            micCleaner: cleanedWith, micCleanerError: failures.isEmpty ? nil : failures.joined(separator: "; "),
+            zeroMics: zeroOnly.isEmpty ? nil : zeroOnly.sorted().map { tracks[$0].base })
         manifest.finalize = report
+        // Before the report is saved: a crash in between leaves the session to recovery, which writes the guide again.
+        let files = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+        try Guide.text(manifest, report, files: files)
+            .write(to: dir.appendingPathComponent(Guide.file), atomically: true, encoding: .utf8)
         try manifest.save(to: dir)
-        for name in rendered where !unreadable.contains(name) {
-            try FileManager.default.removeItem(at: dir.appendingPathComponent(name))
-        }
+        try removeRendered(dir, report)
         if FileManager.default.fileExists(atPath: dir.appendingPathComponent(videoFile).path) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(SessionManifest.framesDir))
         }
         return report
+    }
+
+    /// Deletes the CAFs a finalize rendered, which the report names: `driftMillis` has an entry for every rendered
+    /// segment. A damaged one stays with the unreadable ones, and so does every CAF that was not rendered. Delivery
+    /// calls it too, because a crash between saving the report and deleting the CAFs would otherwise send them to
+    /// the output folder.
+    static func removeRendered(_ dir: URL, _ report: FinalizeReport) throws {
+        let kept = Set(report.unreadable ?? [])
+        for name in report.driftMillis.keys where !kept.contains(name) {
+            let url = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        }
     }
 
     /// One microphone track being cleaned. Its input is read the cleaner's `latency` frames ahead of the range being
@@ -233,9 +255,10 @@ public enum Finalizer {
     }
 
     /// Reading stays on this thread (the track readers are not thread-safe); the cleaners run side by side.
+    /// `heard` says whether the recorded input the cleaner got had any sample that is not zero.
     private static func cleanConcurrently(
         _ cleaners: [Cleaning], _ tracks: [Track], references: [Int], range: Range<Int>
-    ) throws -> [[Float]] {
+    ) throws -> [(cleaned: [Float], heard: Bool)] {
         guard !cleaners.isEmpty else { return [] }
         let inputs = try cleaners.map { c in
             let ahead = (range.lowerBound + c.cleaner.latency)..<(range.upperBound + c.cleaner.latency)
@@ -246,7 +269,8 @@ public enum Finalizer {
             let output = cleaners[j].cleaner.process(mic: inputs[j].mic, reference: inputs[j].reference)
             outputs.withLock { $0[j] = output }
         }
-        return outputs.withLock { $0 }
+        let cleaned = outputs.withLock { $0 }
+        return cleaned.indices.map { j in (cleaned[j], inputs[j].mic.contains { $0 != 0 }) }
     }
 
     static func slideshow(
@@ -298,34 +322,61 @@ public enum Finalizer {
     /// ready, say), `failure` is that error once; otherwise it names each failed track. The 200 characters of
     /// error text are shared among the failed tracks, so every track name stays in the message.
     /// Mac audio is transcribed first, so that mic words repeating it (speakers instead of headphones) are left out.
-    private static func transcribe(_ tracks: [Track], dir: URL, speech: SpeechToText) -> (lines: [TranscriptLine], failure: String?) {
+    /// Its words are then split by voice; if that fails, its lines keep «Собеседники» and `voices` says why.
+    private static func transcribe(
+        _ tracks: [Track], dir: URL, speech: SpeechToText, voices split: SplitVoices?
+    ) -> (lines: [TranscriptLine], failure: String?, voices: String?) {
         let heard = tracks.filter { !$0.reader.placements.isEmpty }
         let isMic = heard.map { $0.speaker == Transcript.me }
         var lines = [[TranscriptLine]](repeating: [], count: heard.count)
         var failures = [String?](repeating: nil, count: heard.count)
         var macWords: [SpokenWord] = []
+        var voicesError: String?
         for i in heard.indices.filter({ !isMic[$0] }) + heard.indices.filter({ isMic[$0] }) {
+            let url = dir.appendingPathComponent(heard[i].base + ".m4a")
             do {
-                var words = try speech(dir.appendingPathComponent(heard[i].base + ".m4a"))
+                var words = try speech(url)
                 if isMic[i] { words = Transcript.withoutEcho(words, heard: macWords) } else { macWords += words }
                 lines[i] = Transcript.lines(words, speaker: heard[i].speaker)
+                guard !isMic[i], !words.isEmpty, let split else { continue }
+                do {
+                    lines[i] = try byVoice(words, turns: split(url))
+                } catch {
+                    voicesError = brief(error)
+                }
             } catch {
                 failures[i] = brief(error)
             }
         }
         let failed = zip(heard, failures).compactMap { track, error in error.map { (track: track.base, error: $0) } }
-        guard let first = failed.first else { return (Transcript.merge(lines), nil) }
+        guard let first = failed.first else { return (Transcript.merge(lines), nil, voicesError) }
         if failed.count == heard.count, failed.allSatisfy({ $0.error == first.error }) {
-            return (Transcript.merge(lines), first.error)
+            return (Transcript.merge(lines), first.error, voicesError)
         }
         let each = 200 / failed.count
-        return (Transcript.merge(lines), failed.map { "\($0.track): \($0.error.prefix(each))" }.joined(separator: "; "))
+        return (Transcript.merge(lines), failed.map { "\($0.track): \($0.error.prefix(each))" }.joined(separator: "; "), voicesError)
+    }
+
+    private struct NoWordInATurn: LocalizedError {
+        var errorDescription: String? { "no word inside a voice turn" }
+    }
+
+    /// Voices are numbered in the order the reader first meets them in the words, so «Собеседник 1» speaks first.
+    /// The diarizer's own ids are kept only to tell voices apart.
+    private static func byVoice(_ words: [SpokenWord], turns: [SpeakerTurn]) throws -> [TranscriptLine] {
+        guard let voices = Transcript.voices(words, turns: turns) else { throw NoWordInATurn() }
+        var order: [Int] = []
+        for voice in voices where !order.contains(voice) { order.append(voice) }
+        return Transcript.lines(words, voices: voices) { voice in
+            order.count == 1 ? Transcript.other : "\(Transcript.other) \(order.firstIndex(of: voice)! + 1)"
+        }
     }
 
     public static func finish(
-        _ dir: URL, speech: SpeechToText? = nil, cleanMics: Bool = false, micModel: MicModel? = nil
+        _ dir: URL, speech: SpeechToText? = nil, voices: SplitVoices? = nil, cleanMics: Bool = false,
+        micModel: MicModel? = nil
     ) throws -> URL {
-        try run(dir, speech: speech, cleanMics: cleanMics, micModel: micModel)
+        try run(dir, speech: speech, voices: voices, cleanMics: cleanMics, micModel: micModel)
         return try rename(dir)
     }
 
@@ -378,12 +429,14 @@ public enum Finalizer {
 
     @discardableResult
     public static func recoverAll(
-        dirs: [URL], speech: SpeechToText? = nil, cleanMics: Bool = false, micModel: MicModel? = nil, onError: (URL, Error) -> Void = { _, _ in }, onReport: (URL, FinalizeReport) -> Void = { _, _ in }
+        dirs: [URL], speech: SpeechToText? = nil, voices: SplitVoices? = nil, cleanMics: Bool = false,
+        micModel: MicModel? = nil, onError: (URL, Error) -> Void = { _, _ in },
+        onReport: (URL, FinalizeReport) -> Void = { _, _ in }
     ) -> [URL] {
         var done: [URL] = []
         for dir in dirs where needsRecovery(dir) {
             do {
-                let report = try run(dir, speech: speech, cleanMics: cleanMics, micModel: micModel)
+                let report = try run(dir, speech: speech, voices: voices, cleanMics: cleanMics, micModel: micModel)
                 let named = try rename(dir)
                 onReport(named, report)
                 done.append(named)

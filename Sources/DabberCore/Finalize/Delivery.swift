@@ -46,11 +46,11 @@ public enum Delivery {
     private static let lock = NSLock()
 
     public static func finishAndDeliver(
-        _ dir: URL, output: URL, mover: Mover = .live, speech: SpeechToText? = nil, cleanMics: Bool = false,
-        micModel: MicModel? = nil
+        _ dir: URL, output: URL, mover: Mover = .live, speech: SpeechToText? = nil, voices: SplitVoices? = nil,
+        cleanMics: Bool = false, micModel: MicModel? = nil
     ) throws -> URL {
         try lock.withLock {
-            let done = try Finalizer.finish(dir, speech: speech, cleanMics: cleanMics, micModel: micModel)
+            let done = try Finalizer.finish(dir, speech: speech, voices: voices, cleanMics: cleanMics, micModel: micModel)
             let moved: URL
             do {
                 moved = try deliver(done, into: output, mover: mover)
@@ -66,20 +66,25 @@ public enum Delivery {
 
     public static func recover(
         _ dirs: [URL], work: URL, output: URL, mover: Mover = .live,
-        speech: SpeechToText? = nil, cleanMics: Bool = false, micModel: MicModel? = nil,
+        speech: SpeechToText? = nil, voices: SplitVoices? = nil, cleanMics: Bool = false, micModel: MicModel? = nil,
         onError: (URL, any Error) -> Void = { _, _ in }, onReport: (URL, FinalizeReport) -> Void = { _, _ in }
     ) -> String? {
         lock.withLock {
             Finalizer.recoverAll(
-                dirs: dirs, speech: speech, cleanMics: cleanMics, micModel: micModel, onError: onError, onReport: onReport)
+                dirs: dirs, speech: speech, voices: voices, cleanMics: cleanMics, micModel: micModel,
+                onError: onError, onReport: onReport)
             return deliverPending(from: work, to: output, mover: mover)
         }
     }
 
+    /// Finished sessions only. Their rendered CAFs, if a crash left them, are deleted first (see
+    /// `Finalizer.removeRendered`), about 1.4 GB per hour of recording that would otherwise go to iCloud.
     public static func deliverPending(from work: URL, to output: URL, mover: Mover = .live) -> String? {
         var failure: String?
-        for dir in Finalizer.sessionFolders(root: work) where (try? SessionManifest.load(from: dir))?.finalize != nil {
+        for dir in Finalizer.sessionFolders(root: work) {
+            guard let report = (try? SessionManifest.load(from: dir))?.finalize else { continue }
             do {
+                try Finalizer.removeRendered(dir, report)
                 _ = try deliver(dir, into: output, mover: mover)
             } catch {
                 failure = failure ?? error.localizedDescription

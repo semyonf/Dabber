@@ -78,6 +78,32 @@ private func render(
     #expect(meter.decibels == -160)
 }
 
+private final class MeterClock: @unchecked Sendable {
+    var now: UInt64 = 5_000_000_000
+}
+
+@Test func levelMeterCountsHowLongOnlyZerosCame() {
+    let clock = MeterClock()
+    let meter = LevelMeter(clock: { clock.now })
+    let zero = [Float](repeating: 0, count: 64)
+    let quiet = [Float](repeating: 1e-4, count: 64)
+    func feed(_ x: [Float]) { x.withUnsafeBufferPointer { meter.update($0.baseAddress!, count: $0.count) } }
+    #expect(meter.zeroSeconds == 0)
+    feed(zero)
+    clock.now += 900_000_000
+    feed(zero)
+    #expect(abs(meter.zeroSeconds - 0.9) < 1e-9)
+    clock.now += 900_000_000
+    feed(quiet)
+    #expect(meter.zeroSeconds == 0)
+    feed(zero)
+    clock.now += 500_000_000
+    feed(zero)
+    #expect(abs(meter.zeroSeconds - 0.5) < 1e-9)
+    clock.now += 2_000_000_000
+    #expect(meter.zeroSeconds == 0, "no buffers for a while is not a run of zeros")
+}
+
 @Test func rendererCountersAndMeterSurviveConcurrentReads() async {
     let r = FeedRenderer()
     let writer = Task.detached {

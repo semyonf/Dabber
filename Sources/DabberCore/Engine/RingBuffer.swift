@@ -41,19 +41,24 @@ public final class RingBuffer: @unchecked Sendable {
 
     public var overruns: Int { dropped.load(ordering: .relaxed) }
 
+    /// Buffers of different sizes in one call (a device with several input streams of different widths) cannot be
+    /// stored, but are not dropped silently either: they become a slot with no bytes, which the writer takes for a
+    /// format mismatch. Dropping them would leave the track empty while the source says it is running.
     public func push(_ list: UnsafePointer<AudioBufferList>, _ time: UnsafePointer<AudioTimeStamp>) {
         let h = head.load(ordering: .relaxed)
         let t = tail.load(ordering: .acquiring)
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
         let count = buffers.count
-        let bytes = count > 0 ? Int(buffers[0].mDataByteSize) : 0
-        guard h - t < slotCount, bytes > 0, count * bytes <= slotBytes else {
+        var bytes = count > 0 ? Int(buffers[0].mDataByteSize) : 0
+        let mixed = buffers.contains { Int($0.mDataByteSize) != bytes }
+        if mixed { bytes = 0 }
+        guard h - t < slotCount, bytes > 0 || mixed, count * bytes <= slotBytes else {
             dropped.wrappingAdd(1, ordering: .relaxed)
             return
         }
         let slot = data + (h % slotCount) * slotBytes
-        for i in 0..<count {
-            guard let src = buffers[i].mData, Int(buffers[i].mDataByteSize) == bytes else {
+        for i in 0..<count where bytes > 0 {
+            guard let src = buffers[i].mData else {
                 dropped.wrappingAdd(1, ordering: .relaxed)
                 return
             }

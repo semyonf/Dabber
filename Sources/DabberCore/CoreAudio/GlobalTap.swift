@@ -11,8 +11,14 @@ public final class GlobalTap: Sendable {
         let tap = try Self.createTap(excludingBundleIDs: bundleIDs)
         tapID = tap
 
-        let tapUID = try getString(tap, address(kAudioTapPropertyUID))
-        format = try getValue(tap, address(kAudioTapPropertyFormat), default: AudioStreamBasicDescription())
+        let tapUID: String
+        do {
+            tapUID = try getString(tap, address(kAudioTapPropertyUID))
+            format = try getValue(tap, address(kAudioTapPropertyFormat), default: AudioStreamBasicDescription())
+        } catch {
+            AudioHardwareDestroyProcessTap(tap)
+            throw error
+        }
 
         let config: [String: Any] = [
             kAudioAggregateDeviceUIDKey: "local.dabber.tap.\(UUID().uuidString)",

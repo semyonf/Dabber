@@ -1,3 +1,5 @@
+<img src="docs/icon.png" width="128" alt="Dabber icon">
+
 # Dabber
 
 [Русская версия](README.ru.md)
@@ -12,15 +14,17 @@ Dabber is a small macOS menu bar app that records what your Mac plays and what y
 - If an enabled microphone stays silent for 10 seconds while the Mac is playing sound, the menu bar icon shows a
   warning, so a lost microphone is noticed during the recording, not after it.
 - **Marks**: press Mark at an important moment and optionally type a comment. Marks become chapters in the
-  recorded files and are also saved to `marks.txt`.
+  recorded files and are also saved to `marks.txt`. Each mark also saves a screenshot, linked from the transcript.
 - **Slides** (optional): with "Record slides" on, Dabber takes a screenshot every 2 seconds and, after Stop, makes a
   video: the mix plays, and each change of the screen stays in the picture until the next change. No screen video
   is recorded. The screenshot can be the whole screen, one window (kept while you switch desktops) or an area.
 - **Clean microphones** (on by default): after Stop, the microphone tracks lose the call audio that the mic heard from
   the Mac's speakers (echo), background noise and the room's reverb, with a small neural model on your Mac.
-- **Transcript** (on your Mac): text and subtitles for every recording, with «Я» and «Собеседники».
+- **Transcript** (on your Mac): text and subtitles for every recording, with «Я» and a label for each voice in Mac audio.
 - **Names from the calendar**: a recording is named after the calendar event that is on (or starts within 15 minutes).
   You can change the name while recording.
+- **Meeting reminder**: while a calendar meeting is on and nothing records it, the menu bar icon turns into a red
+  calendar with an exclamation mark.
 - You choose the folder where finished recordings go.
 - **Virtual microphone "Dabber Mic"** (optional): call apps, OBS or screen recorders can pick "Dabber Mic" as their
   microphone and receive your Mac audio mixed with your real microphone. Chosen apps (Safari by default) are left
@@ -54,8 +58,8 @@ Dabber is built from source on your Mac. There is no prebuilt download.
 | Microphone | First recording (or virtual mic use) with a microphone | To record your microphones |
 | System Audio Recording | First recording (or virtual mic use) with Mac audio | To record sound played by other apps |
 | Input Monitoring | First recording | To notice a double tap of the left Option key (the Mark hotkey). Dabber only listens and only while recording. If you decline, use the Mark button |
-| Screen Recording | First recording with Record slides on | To take the screenshots for the slides video |
-| Calendars (full access) | First recording | To read the title of the current event and name the recording after it. Dabber only reads events. If you decline, recordings are named by date and time |
+| Screen Recording | First mark, or first recording with Record slides on | To take the screenshot of each mark and the screenshots for the slides video |
+| Calendars (full access) | First launch | To name the recording after the current event and to show the red icon when a meeting is on and not recorded. Dabber only reads events. If you decline, recordings are named by date and time and the icon stays as it is |
 
 ## Install
 
@@ -126,6 +130,22 @@ it again.
    are waiting. They are finished one at a time, in the order they were stopped. **Show last recording** opens the
    one finished last in Finder.
 
+The menu bar icon shows at a glance whether Dabber is recording, plus at most one thing that needs you. The details
+are always in the menu.
+
+| Icon | Meaning |
+|---|---|
+| `waveform` | Not recording |
+| `waveform` with `!` | Not recording, something needs attention (see the menu) |
+| red calendar with `!` | A calendar meeting is on and nothing records it |
+| filled record circle | Recording |
+| filled circle with `!` | Recording, something needs attention: a silent microphone, a lost source, or slides without Mac audio |
+| red crossed-out microphone | Recording, but every recorded microphone gives no sound and at least one gives only zeros |
+| bookmark, for a moment | A hotkey mark was made |
+
+Only the two alarms are coloured, the meeting reminder and the crossed-out microphone: both mean a call is being lost
+right now.
+
 If you quit Dabber during a recording or while recordings are still finishing, it finishes all of them first
 ("Finalizing before quit…"). This includes recordings that Dabber finishes at launch after it was closed unexpectedly;
 for those it may first wait up to a minute for the speech model to load. Finishing includes the transcript: once the
@@ -143,10 +163,17 @@ with that name already exists, a number is added. Inside:
                                      only if the backup microphone was used (mono)
   2026-09-24 14-00 Weekly sync.mp4   only with Record slides: the mix with the screen as slides
   marks.txt                          only if you made marks
+  screenshots/                       one PNG per mark, named by its time: 00-12-34.png
   transcript.txt                     the text with times, speakers and marks, if transcription worked
   transcript.srt                     the same text as subtitles for any player
   session.json                       technical details: sources, gaps, restarts
+  README.md                          how to read this folder, for a person or an AI agent
 ```
+
+`README.md` is written for each recording. It names the files this folder has, explains the transcript's speaker
+labels and mark lines, lists what the transcript can get wrong, and lists the problems of this recording: gaps of a
+second or more, a microphone with no sound, and the errors saved in `session.json`. Point an AI agent at the folder,
+and it can read the recording without guessing.
 
 If none of the microphones you enabled is connected when you press Record, Dabber records the system default
 microphone instead and says so, for example "AirPods not connected — recording MacBook Air Microphone". If some
@@ -184,8 +211,8 @@ While recording, press **Mark**. A comment field appears; type a short note and 
 Marks without a comment are called "Mark 1", "Mark 2" and so on. The list under the button shows the time of each
 mark; the minus button removes one.
 
-**Hotkey:** double-tap the left Option key (⌥⌥) to make a mark without opening the menu. A short sound confirms
-it; type the comment later in the menu if you want one. It works only while recording, and only a quick double tap
+**Hotkey:** double-tap the left Option key (⌥⌥) to make a mark without opening the menu. The menu bar icon turns
+into a bookmark for a moment to confirm it; type the comment later in the menu if you want one. It works only while recording, and only a quick double tap
 of the left Option key alone counts (Option with a letter never makes a mark). It needs the Input Monitoring
 permission; without it the menu says "Allow Input Monitoring for the ⌥⌥ hotkey" (System Settings > Privacy &
 Security > Input Monitoring, then quit and start Dabber again).
@@ -193,6 +220,14 @@ Security > Input Monitoring, then quit and start Dabber again).
 After Stop, marks become chapters (plus a first chapter "Start" at 0:00) in the mix and in the track files.
 Chapters were checked in QuickTime Player, Preview and VLC (IINA and iPhone apps were not checked). The same
 marks are written to `marks.txt` as `HH:MM:SS  comment` lines.
+
+**Screenshots:** each mark you set (button or hotkey) also saves a PNG of the display under the mouse cursor to
+`screenshots/` in the recording folder, named by the mark time, for example `screenshots/00-12-34.png`. Dabber's own
+menu is left out of the picture. In `transcript.txt` the mark line names its screenshot:
+`— about money — screenshots/00-12-34.png`. Chapters, `marks.txt` and subtitles show only the comment. Removing a mark
+deletes its screenshot. This happens with Record slides off too, so whatever is on that display at the moment of a
+mark (notifications, chats, passwords) goes into the file. If the screenshot fails, the mark is kept and the menu says
+"Screen: …".
 
 ### Slides
 
@@ -260,6 +295,14 @@ Each source is transcribed on its own: microphones (the backup microphone too) a
 «Собеседники». Stereo Mac audio is mixed down to mono first. Lines the model is unsure about (mean word confidence
 below 0.6) are left out; this removes phrases the model invents from near-silence on a quiet microphone.
 
+Mac audio is then split by voice with a second model on the Mac. With several voices the lines are labelled
+«Собеседник 1», «Собеседник 2» and so on, numbered in the order the voices first speak; with one voice the label is
+«Собеседник». The numbers belong to one recording: «Собеседник 1» in two recordings may be different people. The
+split ignores stretches of a voice shorter than one second, so a short reply may get the label of the voice before
+it. If the split fails, or its model is not loaded yet, Mac audio keeps the label «Собеседники»; the menu does not
+report this, and the reason is saved as `voicesError` in the recording's `session.json`. The split of an hour of Mac
+audio takes about a minute, and Quit waits for it as it waits for the transcription.
+
 When you use speakers instead of headphones, the microphone also hears Mac audio: words that repeat Mac audio are left
 out of «Я». A lone word, or Mac speech the model heard differently through the microphone, may still slip through.
 
@@ -278,21 +321,23 @@ same speech model; until the model is downloaded the menu says so. It can be tur
   "Subtitles left out of the video: …".
 
 If Transcribe is on, the model (about 470 MB) is downloaded and compiled in the background when Dabber starts. The
-first time this takes about 2-5 minutes and needs the internet. The model is stored in
-`~/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3-coreml`. While the model loads, a line under the
-Transcribe switch shows what is happening: "Downloading speech model… 37%" while the files download, then "Preparing
-speech model…" while they are compiled for the Mac (the first time this can take several minutes). Once the model is
-ready, the line says "Speech model ready". If a load fails, the line says "Speech model failed: …" with the reason,
-and after the last allowed attempt it adds "Dabber will try again at the next launch." A recording that finishes
-before the model is ready is delivered without a transcript, and the menu says "Transcript failed: the speech model is not
-ready yet". If the model fails to load, the next recording also goes out without a transcript, and Dabber starts
-loading the model again in the background. After three failed loads Dabber stops trying until it is restarted.
-Network problems do not count toward the three: no connection, a stalled or rate-limited download, a server error.
-They have a limit of their own: after ten of them Dabber also stops trying until it is restarted. A model file that
-is missing on the server or in the cache counts toward the three. Recordings shorter than one second are not
-transcribed. If the transcription of a recording was interrupted twice (a crash, a forced quit or a power loss),
-Dabber does not try a third time: the recording is delivered without a transcript, and the menu says "Transcript
-failed: not attempted: transcription did not finish twice".
+first time this takes about 2-5 minutes and needs the internet. The model is stored in `~/Library/Application
+Support/FluidAudio/Models/parakeet-tdt-0.6b-v3-coreml`. While the model loads, a line under the Transcribe switch
+shows what is happening: "Downloading speech model… 37%" while the files download, then "Preparing speech model…"
+while they are compiled for the Mac (the first time this can take several minutes). Once the model is ready, the line
+says "Speech model ready". If a load fails, the line says "Speech model failed: …" with the reason, and after the last
+allowed attempt it adds "Dabber will try again at the next launch." A recording that finishes before the model is
+ready is delivered without a transcript, and the menu says "Transcript failed: the speech model is not ready yet". The
+voice models (about 22 MB, in `~/Library/Application Support/FluidAudio/Models/speaker-diarization`) are loaded in the
+background together with Parakeet, with the same limits on retries; the line under the switch describes Parakeet only.
+If the model fails to load, the next recording also goes out without a transcript, and Dabber starts loading the model
+again in the background. After three failed loads Dabber stops trying until it is restarted. Network problems do not
+count toward the three: no connection, a stalled or rate-limited download, a server error. They have a limit of their
+own: after ten of them Dabber also stops trying until it is restarted. A model file that is missing on the server or
+in the cache counts toward the three. Recordings shorter than one second are not transcribed. If the transcription of
+a recording was interrupted twice (a crash, a forced quit or a power loss), Dabber does not try a third time: the
+recording is delivered without a transcript, and the menu says "Transcript failed: not attempted: transcription did
+not finish twice".
 
 The **Transcribe** switch under the sources turns transcription on and off. It is on by default. When it is off,
 recordings are delivered without a transcript, and the menu shows no error about it. Dabber also does not load the
@@ -301,13 +346,15 @@ during a recording. Dabber reads it when it starts finishing a recording after S
 transcription that is already running.
 
 If Dabber crashes while transcribing, the recording is not lost: after two unfinished attempts Dabber delivers it
-without a transcript, as described above. If transcription crashes Dabber on every recording, turn Transcribe off.
-If Dabber stops while the model is loading (a crash, a forced quit or a power loss), it turns Transcribe off at the
-next launch, and the menu says "Transcribe turned off: the speech model stopped Dabber while loading. Turn it on to
-try again." Recordings left unfinished from before are then delivered without a transcript. A normal Quit while the
-model is loading does not turn Transcribe off.
+without a transcript, as described above. If transcription crashes Dabber on every recording, turn Transcribe off. If
+Dabber stops while the model is loading (a crash, a forced quit or a power loss), it turns Transcribe off at the next
+launch, and the menu says "Transcribe turned off: a speech model stopped Dabber while loading. Turn it on to try
+again." The same happens if Dabber stops while the voice models load. Recordings left unfinished from before are then
+delivered without a transcript. A normal Quit while the model is loading does not turn Transcribe off.
 
-For checks there is a headless command: `Dabber --transcribe <audio file>` prints the timed lines of one file.
+For checks there are headless commands: `Dabber --transcribe <audio file>` prints the timed lines of one file, and
+`Dabber --split-voices <audio file>` prints its voice turns (start and end in milliseconds, voice id) and how long
+the split took.
 
 ### Recording names
 
@@ -315,6 +362,12 @@ When you press Record, Dabber looks at your calendars for an event that is going
 minutes (all-day events are ignored) and uses its title. The **Name** field shows the name during the recording;
 you can type a different one or clear it. The name is applied when the recording is finished. The full recording
 name is also written as the title tag of the mix file. The characters `/` and `:` in the name are replaced with `-`.
+
+Every 30 seconds Dabber also checks whether a meeting is going on now. Any event with a start and end time counts,
+even one only you are in: a needless reminder costs a glance, a missed call is lost. All-day events and invitations
+you declined do not count. If one is on and nothing records it, the menu bar icon turns into a red calendar with an
+exclamation mark, and the menu says which meeting it is.
+Once you record during a meeting, the icon stays normal for it even if you stop before it ends.
 
 ### Output folder
 
@@ -369,13 +422,19 @@ Your recordings in the output folder are not touched.
 
 - **The Mac audio track is silent.** Check System Settings > Privacy & Security > Screen & System Audio Recording and
   allow Dabber there. Without this permission Dabber cannot capture the Mac audio.
-- **Warning "Screen: no permission".** Record slides is on, but Dabber is not allowed to take screenshots. Open System Settings
+- **Warning "Screen: no permission".** Record slides is on or you made a mark, but Dabber is not allowed to take screenshots. Open System Settings
   > Privacy & Security > Screen & System Audio Recording, allow Dabber in the upper list (not "System Audio Recording
   Only"), then quit and start Dabber again. The sound is recorded either way.
 - **Warning "… not connected — recording …" or "…: no signal for 10 s".** The first means an enabled microphone
   was absent when you started and another one is being recorded. The second means a microphone has been silent for
   10 seconds while the Mac was playing sound: check that the right microphone is enabled, not muted, and that Dabber
   is allowed in Privacy & Security > Microphone.
+- **Warning "…: only zeros for 15 s, macOS passes no sound", or the red crossed-out microphone.** The microphone
+  delivers audio, but every sample is zero, so your voice is not recorded. On 2026-12-01 the cause was the Voice
+  Isolation mic mode: macOS processed the built-in microphone for Dabber with it and passed on only zeros for a whole
+  call, while the microphone itself heard speech. Dabber cannot choose the mic mode itself: macOS lets an app only read
+  it. While Dabber is recording, open Control Center > Mic Mode and choose Standard. macOS keeps this choice for Dabber.
+  After the recording, README.md of that recording lists such a track under "Problems in this recording".
 - **Warning "… waiting for device — recording … (backup)" or "Backup mic … not connected".** A recorded microphone
   was lost. The first means the backup microphone records in its place. The second means the backup microphone is
   absent too: whatever only the lost microphone picked up is not recorded until one of them comes back, while the

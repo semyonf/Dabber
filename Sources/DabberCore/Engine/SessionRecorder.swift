@@ -24,6 +24,8 @@ public struct SourceSnapshot: Sendable, Equatable {
     public let levelDb: Double
     public let silent: Bool
     public var backup = false
+    /// A running mic that has delivered nothing but exact zeros for `SilenceRule.zeroSeconds`.
+    public var zeros = false
 }
 
 public enum BackupState: Sendable, Equatable {
@@ -41,6 +43,7 @@ public struct RecorderStatus: Sendable, Equatable {
     public let lastError: String?
     public var diskWarning: String? = nil
     public var backup: BackupState = .off
+    public var marks: [Mark] = []
 }
 
 public final class SessionRecorder: @unchecked Sendable {
@@ -55,6 +58,7 @@ public final class SessionRecorder: @unchecked Sendable {
         var nextTry = Date.distantPast
         var calmSince: Date?
         var lastFailure: String?
+        var replaced: [String] = []
 
         var source: CaptureSource? { spec?.uid.flatMap { made[$0] } }
         var isStarted: Bool { spec?.uid.map(started.contains) ?? false }
@@ -236,7 +240,28 @@ public final class SessionRecorder: @unchecked Sendable {
     public func setMarkText(id: Int, _ text: String) -> [Mark] { edit { $0.setMarkText(id: id, text) }?.marks ?? [] }
 
     @discardableResult
-    public func removeMark(id: Int) -> [Mark] { edit { $0.removeMark(id: id) }?.marks ?? [] }
+    public func removeMark(id: Int) -> [Mark] {
+        edit { manifest in
+            if let shot = manifest.marks.first(where: { $0.id == id })?.shot, let dir = self.dir {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(shot))
+            }
+            manifest.removeMark(id: id)
+        }?.marks ?? []
+    }
+
+    /// False when the recording has stopped or the mark is gone: the screenshot is taken after the mark and may be late.
+    @discardableResult
+    public func setMarkShot(id: Int, offsetNanos: UInt64, png: Data) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard state.phase == .recording, var manifest, let dir, let file = manifest.setMarkShot(id: id, offsetNanos: offsetNanos)
+        else { return false }
+        let url = dir.appendingPathComponent(file)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try png.write(to: url, options: .atomic)
+        self.manifest = manifest
+        try manifest.save(to: dir)
+        return true
+    }
 
     public func setTitle(_ title: String) { _ = edit { $0.title = title } }
 
@@ -278,13 +303,17 @@ public final class SessionRecorder: @unchecked Sendable {
                 silent = rule.update(micDb: db, computerDb: computerDb, now: now.timeIntervalSince1970)
                 silence[source.writer.baseName] = rule
             }
-            snapshots.append(SourceSnapshot(spec: source.spec, status: source.status, levelDb: db, silent: silent, backup: isBackup))
+            let zeros = source.spec.kind == .mic && source.status == .running
+                && source.writer.meter.zeroSeconds >= SilenceRule.zeroSeconds
+            snapshots.append(SourceSnapshot(
+                spec: source.spec, status: source.status, levelDb: db, silent: silent, backup: isBackup, zeros: zeros))
         }
         let full = checkDisk(at: now)
         let status = RecorderStatus(
             phase: state.phase,
             elapsedSeconds: startedAt.map { now.timeIntervalSince($0) } ?? 0,
-            sources: snapshots, sessionDir: dir, lastError: lastError, diskWarning: diskWarning, backup: backupState)
+            sources: snapshots, sessionDir: dir, lastError: lastError, diskWarning: diskWarning, backup: backupState,
+            marks: manifest?.marks ?? [])
         lock.unlock()
         if let full {
             DispatchQueue.global().async { [weak self] in self?.stopAfterError(RecorderError.diskFull(freeBytes: full)) }
@@ -307,6 +336,10 @@ public final class SessionRecorder: @unchecked Sendable {
             if wanted {
                 let turningOn = !backup.on
                 backup.on = true
+                if turningOn {
+                    backup.replaced = sources.filter { ran.contains(ObjectIdentifier($0)) && $0.status != .running }.map(\.spec.name)
+                    markSwitch(at: now, from: backup.replaced.joined(separator: ", "), to: spec.name + " (backup)")
+                }
                 if turningOn || (backup.pending == 0 && backupStalled && now >= backup.nextTry) {
                     backup.pending += 1
                     backup.nextTry = now.addingTimeInterval(BackupPolicy.retrySeconds)
@@ -314,6 +347,7 @@ public final class SessionRecorder: @unchecked Sendable {
                 }
             } else if backup.on {
                 backup.on = false
+                markSwitch(at: backup.calmSince ?? now, from: spec.name + " (backup)", to: backup.replaced.joined(separator: ", "))
                 pauseBackup(uid)
             }
         }
@@ -330,6 +364,15 @@ public final class SessionRecorder: @unchecked Sendable {
             return .failed(why)
         case .stopped: return backup.pending > 0 ? .recording : .missing
         }
+    }
+
+    private func markSwitch(at date: Date, from: String, to: String) {
+        guard var manifest, let dir, let startedAt else { return }
+        let offset = UInt64(max(0, date.timeIntervalSince(startedAt)) * 1e9)
+        let mark = manifest.addMark(atNanos: manifest.sessionStartNanos + offset)
+        manifest.setMarkText(id: mark.id, "\(from) → \(to)")
+        self.manifest = manifest
+        try? manifest.save(to: dir)
     }
 
     public func setBackup(_ spec: SourceSpec?) {

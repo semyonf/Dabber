@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.object(forKey: transcribeKey) as? Bool ?? true
     }
     nonisolated private static var speech: SpeechToText? { transcribeOn ? ParakeetSpeech.shared.transcribe : nil }
+    nonisolated private static var voices: SplitVoices? { transcribeOn ? VoiceSplitter.shared.split : nil }
     /// "Clean up microphones" in the menu; on unless switched off. Read when a recording is finished.
     static let cleanMicsKey = "cleanMics"
     nonisolated private static var cleanMicsOn: Bool {
@@ -58,8 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         persistNames: { UserDefaults.standard.set($0, forKey: namesKey) },
         finalize: {
             try Delivery.finishAndDeliver(
-                $0, output: $1, speech: speech, cleanMics: cleanMicsOn, micModel: LocalVqeModel.shared.model)
+                $0, output: $1, speech: speech, voices: voices, cleanMics: cleanMicsOn,
+                micModel: LocalVqeModel.shared.model)
         },
+        screen: LiveScreenGrabber(),
         calendar: EventKitCalendar(),
         outputFolder: UserDefaults.standard.string(forKey: outputKey).map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? AppPaths.recordingsRoot,
@@ -72,7 +75,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         transcribeOn: transcribeOn,
         persistTranscribe: {
             UserDefaults.standard.set($0, forKey: transcribeKey)
-            if $0 { ParakeetSpeech.shared.prepare() }
+            if $0 {
+                ParakeetSpeech.shared.prepare()
+                VoiceSplitter.shared.prepare()
+            }
         },
         speechStatus: { ParakeetSpeech.shared.status },
         hotkey: LiveMarkHotkey(),
@@ -109,23 +115,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            (try? Delivery.adoptUnfinished(from: AppPaths.recordingsRoot, into: work)) != nil {
             defaults.set(true, forKey: Self.legacyKey)
         }
-        let marker = ParakeetSpeech.loadMarker(in: AppPaths.supportRoot)
-        if FileManager.default.fileExists(atPath: marker.path) {
-            try? FileManager.default.removeItem(at: marker)
+        let markers = [ParakeetSpeech.loadMarker(in: AppPaths.supportRoot), VoiceSplitter.loadMarker(in: AppPaths.supportRoot)]
+        let stopped = markers.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !stopped.isEmpty {
+            for marker in stopped { try? FileManager.default.removeItem(at: marker) }
             Self.model.speechLoadStoppedDabber()
         }
         ParakeetSpeech.shared.markLoads(in: AppPaths.supportRoot)
-        if Self.transcribeOn { ParakeetSpeech.shared.prepare() }
+        VoiceSplitter.shared.markLoads(in: AppPaths.supportRoot)
+        if Self.transcribeOn {
+            ParakeetSpeech.shared.prepare()
+            VoiceSplitter.shared.prepare()
+        }
         if Self.cleanMicsOn { LocalVqeModel.shared.prepare() }
         let pending = Finalizer.sessionFolders(root: work)
         Self.model.finishBeforeQuit(Task.detached(priority: .utility) {
             ParakeetSpeech.removeStaleTempFiles()
             let speech = Self.speech
+            let voices = Self.voices
             if speech != nil, pending.contains(where: Finalizer.needsRecovery) {
                 await ParakeetSpeech.shared.waitIfCached(seconds: 60)
             }
             let failure = Delivery.recover(
-                pending, work: work, output: output, speech: speech, cleanMics: Self.cleanMicsOn,
+                pending, work: work, output: output, speech: speech, voices: voices, cleanMics: Self.cleanMicsOn,
                 micModel: LocalVqeModel.shared.model,
                 onError: { dir, error in Task { @MainActor in Self.model.recoveryFailed(dir, error) } },
                 onReport: { dir, report in Task { @MainActor in Self.model.recovered(dir, report) } })
@@ -143,6 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if !Self.wasRecording { Self.setLive(false) }
                 }
                 Self.ticks += 1
+                // Every 30 s, from the first tick: the calendar meeting that is on, for the red icon.
+                if Self.ticks % 600 == 1 { Task { await Self.model.checkCalendar() } }
                 guard Self.model.menuOpen || Self.ticks % 4 == 0 else { return }
                 Self.model.tick()
                 Self.feed.tick()
@@ -166,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             await Self.model.prepareToQuit()
             ParakeetSpeech.shared.quitting()
+            VoiceSplitter.shared.quitting()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

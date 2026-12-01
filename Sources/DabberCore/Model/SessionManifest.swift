@@ -79,6 +79,8 @@ public struct FinalizeReport: Codable, Equatable, Sendable {
     public var unreadable: [String]?
     public var transcriptError: String?
     public var subtitlesError: String?
+    /// Why the Mac audio lines say «Собеседники» instead of one name per voice. Not shown in the menu.
+    public var voicesError: String?
     /// Microphone tracks that were cleaned; nil when cleaning was off.
     public var cleanedMics: [String]?
     /// Per cleaned track, how late the mic heard Mac audio. A track without a clear echo is not listed.
@@ -87,11 +89,13 @@ public struct FinalizeReport: Codable, Equatable, Sendable {
     public var micCleaner: String?
     /// Tracks on which the model failed part way; the rest of such a track is left as recorded.
     public var micCleanerError: String?
+    /// Microphone tracks whose recorded audio is all exact zeros although the device delivered it; nil when none.
+    public var zeroMics: [String]?
     public init(
         totalFrames: Int, gaps: [GapRecord], driftMillis: [String: Double], resampled: [String], slidesError: String? = nil,
-        unreadable: [String]? = nil, transcriptError: String? = nil, subtitlesError: String? = nil,
+        unreadable: [String]? = nil, transcriptError: String? = nil, subtitlesError: String? = nil, voicesError: String? = nil,
         cleanedMics: [String]? = nil, echoDelayMillis: [String: Double]? = nil,
-        micCleaner: String? = nil, micCleanerError: String? = nil
+        micCleaner: String? = nil, micCleanerError: String? = nil, zeroMics: [String]? = nil
     ) {
         self.totalFrames = totalFrames
         self.gaps = gaps
@@ -101,10 +105,12 @@ public struct FinalizeReport: Codable, Equatable, Sendable {
         self.unreadable = unreadable
         self.transcriptError = transcriptError
         self.subtitlesError = subtitlesError
+        self.voicesError = voicesError
         self.cleanedMics = cleanedMics
         self.echoDelayMillis = echoDelayMillis
         self.micCleaner = micCleaner
         self.micCleanerError = micCleanerError
+        self.zeroMics = zeroMics
     }
 }
 
@@ -168,6 +174,23 @@ public struct SessionManifest: Codable, Equatable, Sendable {
 
     public mutating func removeMark(id: Int) {
         marks.removeAll { $0.id == id }
+    }
+
+    public static let screenshotsDir = "screenshots"
+
+    /// Names the screenshot of a mark by its time and stores the name in the mark. Nil when no mark has this id and
+    /// offset, or it has a screenshot already: ids are reused after the last mark is removed, so the id alone could
+    /// be another mark's.
+    public mutating func setMarkShot(id: Int, offsetNanos: UInt64) -> String? {
+        guard let i = marks.firstIndex(where: { $0.id == id && $0.offsetNanos == offsetNanos }), marks[i].shot == nil
+        else { return nil }
+        let s = Int(offsetNanos / 1_000_000_000)
+        let base = "\(Self.screenshotsDir)/" + String(format: "%02d-%02d-%02d", s / 3600, s % 3600 / 60, s % 60)
+        let taken = Set(marks.compactMap(\.shot))
+        var n = 1
+        while taken.contains(n == 1 ? base + ".png" : "\(base) \(n).png") { n += 1 }
+        marks[i].shot = n == 1 ? base + ".png" : "\(base) \(n).png"
+        return marks[i].shot
     }
 
     public static let framesDir = "frames"

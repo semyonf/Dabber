@@ -13,6 +13,7 @@ public protocol RecordingEngine: Sendable {
     func setMarkText(id: Int, _ text: String) -> [Mark]
     func removeMark(id: Int) -> [Mark]
     func addFrame(atNanos: UInt64, data: Data) throws -> Bool
+    func setMarkShot(id: Int, offsetNanos: UInt64, png: Data) throws -> Bool
 }
 
 extension SessionRecorder: RecordingEngine {
@@ -46,6 +47,8 @@ public final class RecorderModel {
         public var levelDb: Double = -160
         public var status: SourceStatus?
         public var silent = false
+        /// Recording and delivering only exact zeros: see `SilenceRule.zeroSeconds`.
+        public var zeros = false
         public var connected = true
         public var label: String { id == RecorderModel.computerID ? "Mac audio" : name }
         public var title: String { connected ? label : "\(label) (not connected)" }
@@ -78,6 +81,8 @@ public final class RecorderModel {
     public private(set) var phase: RecorderPhase = .idle
     public private(set) var elapsed = "0:00"
     public private(set) var warning: String?
+    /// Recording, a mic gives only zeros and no other mic gives sound: the voice of the person recording is lost.
+    public private(set) var micLost = false
     public private(set) var errorText: String?
     public private(set) var lastSessionDir: URL?
     public private(set) var marks: [Mark] = []
@@ -92,6 +97,8 @@ public final class RecorderModel {
     public private(set) var menuOpen = false
     public private(set) var hotkeyAllowed: Bool?
     public private(set) var backupUID: String?
+    /// The calendar meeting going on now, from the last `checkCalendar`.
+    public private(set) var meeting: CalendarEvent?
 
     private let engine: any RecordingEngine
     private let catalog: any DeviceCatalog
@@ -102,6 +109,10 @@ public final class RecorderModel {
     private let clock: @Sendable () -> UInt64
     private let calendar: any CalendarSource
     private let slides: SlideRecorder?
+    private let screen: (any ScreenGrabber)?
+    /// The screenshot of the last mark, while it is taken. Tests wait on it.
+    private(set) var shooting: Task<Void, Never>?
+    private var shotNote: String?
     private let persistSlides: @Sendable (Bool) -> Void
     private let persistScreenTarget: @Sendable (ScreenTarget) -> Void
     private let persistTranscribe: @Sendable (Bool) -> Void
@@ -125,6 +136,11 @@ public final class RecorderModel {
     private var stopErrorSeen = false
     private var notices: [String] = []
     private var deliveryNote: String?
+    /// Meetings that had a recording going: stopping early does not bring the alarm back for them.
+    private var recordedMeetings: Set<String> = []
+    /// A check that waits on EventKit (a slow calendar daemon, the permission prompt at first launch) is not joined
+    /// by another one every half minute.
+    private var checkingCalendar = false
 
     public init(
         engine: any RecordingEngine, catalog: any DeviceCatalog, enabledIDs: Set<String>,
@@ -132,6 +148,7 @@ public final class RecorderModel {
         persist: @escaping @Sendable (Set<String>) -> Void,
         persistNames: @escaping @Sendable ([String: String]) -> Void = { _ in },
         finalize: @escaping @Sendable (URL, URL) throws -> URL = { try Delivery.finishAndDeliver($0, output: $1) },
+        screen: (any ScreenGrabber)? = nil,
         clock: @escaping @Sendable () -> UInt64 = HostClock.nowNanos,
         calendar: any CalendarSource = NoCalendar(),
         outputFolder: URL = AppPaths.recordingsRoot,
@@ -155,6 +172,7 @@ public final class RecorderModel {
         self.persist = persist
         self.persistNames = persistNames
         self.finalize = finalize
+        self.screen = screen
         self.clock = clock
         self.calendar = calendar
         self.outputFolder = outputFolder
@@ -183,6 +201,30 @@ public final class RecorderModel {
         !quitting && !stopping && !starting && (isRecording || rows.contains(where: \.enabled))
     }
     public var canMark: Bool { phase == .recording && !stopping }
+    /// Slides mean a call, and without Mac audio the recording keeps only your side of it. The menu bar icon shows a
+    /// problem so this is caught while the call is still on.
+    public var slidesWithoutMacAudio: Bool {
+        isRecording && slidesOn && slides != nil && !rows.contains { $0.id == Self.computerID && $0.enabled }
+    }
+    /// A meeting is on in the calendar and nothing records it. The menu bar icon turns into a red calendar so the call
+    /// is not lost.
+    public var meetingNotRecorded: Bool {
+        guard !isRecording, let meeting, meeting.end > Date() else { return false }
+        return !recordedMeetings.contains(Self.key(meeting))
+    }
+
+    /// Called every half minute by the app. With a recording going, the meeting it overlaps counts as recorded.
+    public func checkCalendar(now: Date = Date()) async {
+        guard !checkingCalendar else { return }
+        checkingCalendar = true
+        defer { checkingCalendar = false }
+        let events = await calendar.events(from: now, to: now.addingTimeInterval(60))
+        meeting = CalendarEvent.ongoingMeeting(events, at: now)
+        if isRecording, let meeting { recordedMeetings.insert(Self.key(meeting)) }
+    }
+
+    private static func key(_ event: CalendarEvent) -> String { "\(event.title)|\(event.start.timeIntervalSince1970)" }
+
     public var finishing: String? {
         switch pending.count {
         case 0: return nil
@@ -204,6 +246,31 @@ public final class RecorderModel {
         saveComment()
         marks = engine.addMark(atNanos: now)
         editingMarkID = marks.last?.id
+        if let mark = marks.last { shoot(mark) }
+    }
+
+    /// Takes the screenshot off the main thread. It may come after a stop or a removal; the engine then drops it.
+    private func shoot(_ mark: Mark) {
+        guard let screen else { return }
+        guard screen.allowed() else {
+            shotNote = "Screen: no permission (Privacy & Security > Screen & System Audio Recording)"
+            return tick()
+        }
+        let engine = self.engine
+        let target = screenTarget
+        shooting = Task {
+            let note = await Task.detached { () -> String? in
+                do {
+                    let png = try Frames.png(Frames.scaled(await screen.grab(target).image))
+                    _ = try engine.setMarkShot(id: mark.id, offsetNanos: mark.offsetNanos, png: png)
+                    return nil
+                } catch {
+                    return "Screen: \(error)"
+                }
+            }.value
+            if isRecording { shotNote = note }
+            tick()
+        }
     }
 
     public func saveComment() {
@@ -275,11 +342,12 @@ public final class RecorderModel {
         }
     }
 
-    /// At launch, when the last model load never finished: the next load would likely crash Dabber again.
+    /// At launch, when the last load of Parakeet or of the voice models never finished: the next load would likely
+    /// crash Dabber again. Transcribe covers both, so both stay off until it is turned on.
     public func speechLoadStoppedDabber() {
         transcribeOn = false
         persistTranscribe(false)
-        notices.append("Transcribe turned off: the speech model stopped Dabber while loading. Turn it on to try again.")
+        notices.append("Transcribe turned off: a speech model stopped Dabber while loading. Turn it on to try again.")
         tick()
     }
 
@@ -336,6 +404,7 @@ public final class RecorderModel {
                 next[i].levelDb = old.levelDb
                 next[i].status = old.status
                 next[i].silent = old.silent
+                next[i].zeros = old.zeros
             }
         }
         rows = next
@@ -353,7 +422,8 @@ public final class RecorderModel {
     private func rememberNames() {
         let kept = enabledIDs.union(backupUID.map { [$0] } ?? [])
         var next = names.filter { kept.contains($0.key) }
-        for row in rows where row.connected && row.id != Self.computerID && kept.contains(row.id) {
+        // An unplugged row still has a real name while the session that recorded it runs; keep that name too.
+        for row in rows where row.name != row.id && row.id != Self.computerID && kept.contains(row.id) {
             next[row.id] = row.name
         }
         guard next != names else { return }
@@ -467,9 +537,15 @@ public final class RecorderModel {
             next[i].levelDb = snapshot?.levelDb ?? -160
             next[i].status = snapshot?.status
             next[i].silent = snapshot.map { $0.silent && $0.status == .running } ?? false
+            next[i].zeros = snapshot.map { $0.zeros && $0.status == .running } ?? false
             guard let snapshot else { continue }
             if snapshot.status == .waitingForDevice, absentAtStart.contains(next[i].id) { continue }
-            if next[i].silent { notes.append("\(next[i].label): no signal for 10 s") }
+            if next[i].zeros {
+                notes.append("\(next[i].label): only zeros for \(Int(SilenceRule.zeroSeconds)) s, macOS passes no sound "
+                    + "(Control Center > Mic Mode: try Standard)")
+            } else if next[i].silent {
+                notes.append("\(next[i].label): no signal for 10 s")
+            }
             if snapshot.backup { continue }
             if let sessionBackup, snapshot.spec.uid == sessionBackup.uid { continue }
             switch snapshot.status {
@@ -492,13 +568,21 @@ public final class RecorderModel {
             }
         }
         if next != rows { rows = next }
+        let mics = status.sources.filter { $0.spec.kind == .mic }
+        let lost = status.phase == .recording && mics.contains { $0.zeros && $0.status == .running }
+            && !mics.contains { $0.status == .running && !$0.zeros && $0.levelDb > -160 }
+        if lost != micLost { micLost = lost }
+        if status.phase == .recording, status.marks != marks { marks = status.marks }
         if status.phase == .idle, !marks.isEmpty || editingMarkID != nil {
             marks = []
             editingMarkID = nil
             draft = ""
         }
         if status.phase == .idle, !title.isEmpty { title = "" }
-        if status.phase == .idle { sessionBackup = nil }
+        if status.phase == .idle {
+            sessionBackup = nil
+            shotNote = nil
+        }
         if status.phase == .idle, !sessionMics.isEmpty {
             sessionMics = []
             refreshDevices()
@@ -516,6 +600,7 @@ public final class RecorderModel {
         case .failed(let why): notes.append("Screen: \(why)")
         case .on, nil: break
         }
+        if let shotNote, !notes.contains(shotNote) { notes.append(shotNote) }
         if let note = status.diskWarning { notes.append(note) }
         if let error = status.lastError, !stopErrorSeen { notes.append("stopped: \(error)") }
         if let deliveryNote { notes.append("Saved in the local folder: \(deliveryNote)") }
@@ -604,6 +689,10 @@ public final class RecorderModel {
             if recordSlides { slides?.start { try engine.addFrame(atNanos: $0, data: $1) } }
             hotkeyAllowed = hotkey?.start { [weak self] in Task { @MainActor in self?.mark() } }
             self.title = title
+            if let meeting = CalendarEvent.ongoingMeeting(events, at: now) {
+                self.meeting = meeting
+                recordedMeetings.insert(Self.key(meeting))
+            }
             sessionMics = startSpecs.filter { $0.kind == .mic }
             sessionBackup = backupSpec(recorded: Set(startSpecs.compactMap(\.uid)))
             if sessionBackup != backup { engine.setBackup(sessionBackup) }

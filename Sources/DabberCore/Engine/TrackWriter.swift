@@ -10,6 +10,8 @@ public final class LevelMeter: Sendable {
 
     private let bits = Atomic<UInt32>(Float(-160).bitPattern)
     private let updated = Atomic<UInt64>(0)
+    /// When the current run of buffers that are all exact zeros began; 0 while the last buffer had any sound.
+    private let zerosSince = Atomic<UInt64>(0)
     private let clock: @Sendable () -> UInt64
 
     init(clock: @escaping @Sendable () -> UInt64 = HostClock.nowNanos) {
@@ -17,18 +19,41 @@ public final class LevelMeter: Sendable {
     }
 
     public var decibels: Double {
-        let now = clock(), last = updated.load(ordering: .relaxed)
-        guard now < last || now - last < Self.staleNanos else { return -160 }
+        guard fresh else { return -160 }
         return Double(Float(bitPattern: bits.load(ordering: .relaxed)))
+    }
+
+    /// How long the source has been delivering buffers of nothing but exact zeros, which no real microphone does:
+    /// even a quiet room has noise. 0 while it delivers sound, and while it delivers nothing at all.
+    public var zeroSeconds: Double {
+        let since = zerosSince.load(ordering: .relaxed)
+        guard since > 0, fresh else { return 0 }
+        let last = updated.load(ordering: .relaxed)
+        return last > since ? Double(last - since) / 1e9 : 0
+    }
+
+    private var fresh: Bool {
+        let now = clock(), last = updated.load(ordering: .relaxed)
+        return now < last || now - last < Self.staleNanos
     }
 
     func update(_ samples: UnsafePointer<Float>, count: Int) {
         guard count > 0 else { return }
         var sum: Float = 0
-        for i in 0..<count { sum += samples[i] * samples[i] }
+        var zeros = true
+        for i in 0..<count {
+            sum += samples[i] * samples[i]
+            if samples[i] != 0 { zeros = false }
+        }
         let rms = (sum / Float(count)).squareRoot()
+        let now = clock()
         bits.store((rms > 0 ? 20 * log10(rms) : -160).bitPattern, ordering: .relaxed)
-        updated.store(clock(), ordering: .relaxed)
+        if !zeros {
+            zerosSince.store(0, ordering: .relaxed)
+        } else if zerosSince.load(ordering: .relaxed) == 0 {
+            zerosSince.store(now, ordering: .relaxed)
+        }
+        updated.store(now, ordering: .relaxed)
     }
 }
 
@@ -108,7 +133,10 @@ public final class TrackWriter: @unchecked Sendable {
 
     private func open(format: AudioStreamBasicDescription, reason: String) throws {
         var asbd = format
-        guard let sourceFormat = AVAudioFormat(streamDescription: &asbd),
+        // AVAudioFormat(streamDescription:) returns nil above 2 channels without a layout (MacBook Air mic has 3).
+        let layout = format.mChannelsPerFrame > 2
+            ? AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | format.mChannelsPerFrame) : nil
+        guard let sourceFormat = AVAudioFormat(streamDescription: &asbd, channelLayout: layout),
               let targetFormat = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: AVAudioChannelCount(channels),
                 interleaved: true),
@@ -117,7 +145,12 @@ public final class TrackWriter: @unchecked Sendable {
             throw CAError(status: kAudioFormatUnsupportedDataFormatError,
                           op: "converter for \(format.mSampleRate) Hz \(format.mChannelsPerFrame) ch")
         }
-        converter.downmix = true
+        // Downmix of a discrete layout gives silence, so above 2 channels take the first channels instead.
+        if layout == nil {
+            converter.downmix = true
+        } else {
+            converter.channelMap = (0..<channels).map { NSNumber(value: $0) }
+        }
         let bufferCount = sourceFormat.isInterleaved ? 1 : Int(format.mChannelsPerFrame)
         let slotFrames = ring.slotBytes / Int(format.mBytesPerFrame) / bufferCount
         guard let input = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(slotFrames)),
@@ -126,19 +159,25 @@ public final class TrackWriter: @unchecked Sendable {
                 frameCapacity: AVAudioFrameCount(Double(slotFrames) * 48_000 / format.mSampleRate) + 64)
         else { throw CAError(status: kAudio_MemFullError, op: "pcm buffers") }
         let file = SessionNaming.segmentFile(base: baseName, index: records.count)
+        let url = dir.appendingPathComponent(file)
         var fileFormat = targetFormat.streamDescription.pointee
         var ref: ExtAudioFileRef?
         try check(
             ExtAudioFileCreateWithURL(
-                dir.appendingPathComponent(file) as CFURL, kAudioFileCAFType, &fileFormat, nil,
-                AudioFileFlags.eraseFile.rawValue, &ref),
+                url as CFURL, kAudioFileCAFType, &fileFormat, nil, AudioFileFlags.eraseFile.rawValue, &ref),
             "create caf")
         var client = fileFormat
-        try check(
-            ExtAudioFileSetProperty(
-                ref!, kExtAudioFileProperty_ClientDataFormat,
-                UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &client),
-            "set client format")
+        do {
+            try check(
+                ExtAudioFileSetProperty(
+                    ref!, kExtAudioFileProperty_ClientDataFormat,
+                    UInt32(MemoryLayout<AudioStreamBasicDescription>.size), &client),
+                "set client format")
+        } catch {
+            ExtAudioFileDispose(ref!)
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
         current = OpenSegment(
             record: SegmentRecord(
                 file: file, startNanos: 0, frames: 0, endNanos: nil, sourceRate: format.mSampleRate,
@@ -227,17 +266,23 @@ public final class TrackWriter: @unchecked Sendable {
         current = seg
     }
 
+    /// A segment that never got audio is deleted along with its record. Its record has no start time, so the
+    /// finalizer would neither render nor delete the file, and the empty CAF would go out with the session. This
+    /// happens when the IO fails to start or a restart comes before the first buffer. The segment is still opened
+    /// before the IO starts, so that the first buffers always have a file to go to.
     private func finishCurrent() {
         guard current != nil else { return }
         convert(endOfStream: true)
         guard var done = current else { return }
         ExtAudioFileDispose(done.file)
-        if let last = done.lastHeader {
-            let seconds = Double(done.tracker.frames(in: last)) / done.record.sourceRate
-            done.record.endNanos = HostClock.nanos(hostTime: last.hostTime) + UInt64(seconds * 1e9)
-        }
-        records.append(done.record)
         current = nil
+        guard let last = done.lastHeader else {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(done.record.file))
+            return notifySegments()
+        }
+        let seconds = Double(done.tracker.frames(in: last)) / done.record.sourceRate
+        done.record.endNanos = HostClock.nanos(hostTime: last.hostTime) + UInt64(seconds * 1e9)
+        records.append(done.record)
         notifySegments()
     }
 }

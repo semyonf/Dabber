@@ -197,7 +197,7 @@ private func destFrame(_ nanos: UInt64) -> Int { Int((Double(nanos) * 48_000 / 1
 
     try Finalizer.run(dir)
     let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-    #expect(names == ["mic - A.m4a", "mic - A.seg002.caf", "mix.m4a", "session.json", "stray.caf"])
+    #expect(names == ["README.md", "mic - A.m4a", "mic - A.seg002.caf", "mix.m4a", "session.json", "stray.caf"])
 }
 
 @Test(arguments: [

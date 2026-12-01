@@ -4,11 +4,14 @@ public struct Mark: Codable, Equatable, Sendable, Identifiable {
     public let id: Int
     public let offsetNanos: UInt64
     public var text: String
+    /// The screenshot taken when the user set the mark, relative to the session folder. Never in chapter titles.
+    public var shot: String?
 
-    public init(id: Int, offsetNanos: UInt64, text: String = "") {
+    public init(id: Int, offsetNanos: UInt64, text: String = "", shot: String? = nil) {
         self.id = id
         self.offsetNanos = offsetNanos
         self.text = text
+        self.shot = shot
     }
 
     public var seconds: Double { Double(offsetNanos) / 1e9 }

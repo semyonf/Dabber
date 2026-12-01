@@ -88,4 +88,5 @@ import Testing
     let loaded = try SessionManifest.load(from: dir)
     #expect(loaded.frames.isEmpty)
     #expect(loaded.finalize?.slidesError == nil)
+    #expect(loaded.finalize?.voicesError == nil)
 }

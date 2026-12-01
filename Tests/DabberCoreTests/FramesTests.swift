@@ -40,6 +40,14 @@ func screen(width: Int = 1920, height: Int = 1080, gray: CGFloat = 1, rects: [CG
     #expect(Frames.changed(base, try Frames.thumbnail(screen(gray: 0))))
 }
 
+@Test func pngKeepsTheSize() throws {
+    let data = try Frames.png(screen(rects: [CGRect(x: 100, y: 100, width: 300, height: 200)]))
+    let source = CGImageSourceCreateWithData(data as CFData, nil)!
+    #expect(CGImageSourceGetType(source) as String? == "public.png")
+    let back = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+    #expect((back.width, back.height) == (1920, 1080))
+}
+
 @Test func heicRoundTripKeepsTheSize() throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("f-\(UUID().uuidString).heic")
     let data = try Frames.heic(screen(rects: [CGRect(x: 100, y: 100, width: 300, height: 200)]))

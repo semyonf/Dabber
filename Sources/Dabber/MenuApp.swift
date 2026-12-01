@@ -10,15 +10,50 @@ struct MenuApp: App {
         MenuBarExtra {
             MenuContent(model: AppDelegate.model, feed: AppDelegate.feed)
         } label: {
-            Image(systemName: icon)
+            let icon = Self.icon
+            if icon.isRed {
+                Image(nsImage: Self.red(icon))
+            } else {
+                Image(systemName: icon.symbol).accessibilityLabel(icon.label)
+            }
         }
         .menuBarExtraStyle(.window)
     }
 
-    @MainActor private var icon: String {
+    /// The menu bar draws symbols as templates and drops their color, so a red icon has to be a plain image.
+    private static func red(_ icon: MenuBarIcon) -> NSImage {
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            .applying(.init(paletteColors: [.systemRed]))
+        let image = NSImage(systemSymbolName: icon.symbol, accessibilityDescription: icon.label)?
+            .withSymbolConfiguration(config) ?? NSImage()
+        image.isTemplate = false
+        return image
+    }
+
+    @MainActor private static var icon: MenuBarIcon {
         let model = AppDelegate.model
-        if model.warning != nil || AppDelegate.feed.hasProblem { return "exclamationmark.triangle.fill" }
-        return model.isRecording ? "record.circle.fill" : "waveform"
+        return .pick(
+            markMade: IconFlash.shared.on, recording: model.isRecording,
+            problem: model.warning != nil || AppDelegate.feed.hasProblem || model.slidesWithoutMacAudio,
+            meetingNotRecorded: model.meetingNotRecorded, micLost: model.micLost)
+    }
+}
+
+/// Shows a bookmark in the menu bar for a moment to confirm a hotkey mark without a sound on the call.
+@MainActor @Observable
+final class IconFlash {
+    static let shared = IconFlash()
+    private(set) var on = false
+    private var blinks = 0
+
+    func blink() {
+        blinks += 1
+        let blink = blinks
+        on = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            if blink == blinks { on = false }
+        }
     }
 }
 
@@ -121,6 +156,13 @@ struct RecordHeader: View {
                 }
                 Spacer()
             }
+            if model.meetingNotRecorded, let meeting = model.meeting {
+                let name = meeting.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                Notice(text: (name.isEmpty ? "A meeting" : "«\(name)»") + " is on in the calendar and is not being recorded", color: .red)
+            }
+            if model.slidesWithoutMacAudio {
+                Notice(text: "Slides are recorded without Mac audio: only your side of the call is kept", color: .orange)
+            }
             if let warning = model.warning { Notice(text: warning, color: .orange) }
             if let error = model.errorText { Notice(text: error, color: .red) }
         }
@@ -170,6 +212,7 @@ struct Notice: View {
         Label(text, systemImage: "exclamationmark.triangle.fill")
             .font(.caption)
             .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -376,14 +419,37 @@ struct LiveTranscriptView: View {
                         ?? "Listening… a line appears about 8 s after it is said.")
                         .font(.caption).foregroundStyle(.secondary)
                     if floating { Spacer() }
-                } else if !floating {
-                    // In the menu: the last lines without a scroll view. The menu window takes its content's ideal
-                    // height, and a ScrollView with only a maximum height has an ideal height of zero there, so the
-                    // lines were hidden. The whole history is in the pinned panel.
+                } else if !floating && lines.count <= 6 {
+                    // A few lines in the menu: no scroll view. The menu window takes its content's ideal height, and
+                    // a ScrollView with only a maximum height has an ideal height of zero there, so lines were hidden.
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(lines.suffix(6)) { line in row(line) }
+                        ForEach(lines) { line in row(line) }
                     }
                     .fixedSize(horizontal: false, vertical: true)
+                    if let status = LiveTranscriber.shared.status {
+                        Text("Live transcript \(status)").font(.caption).foregroundStyle(.orange)
+                    }
+                } else if !floating {
+                    // More lines: a scroll view with a fixed height, which gives the menu an ideal height to take.
+                    // It follows new lines only while you are at the bottom, so reading back is not interrupted.
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(lines) { line in row(line).id(line.id) }
+                            }
+                            .padding(.trailing, 6)
+                        }
+                        .frame(height: 220)
+                        .onScrollGeometryChange(for: Bool.self) { g in
+                            g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 24
+                        } action: { _, atBottom in
+                            LiveFollow.shared.atBottom = atBottom
+                        }
+                        .onAppear { proxy.scrollTo(lines.last?.id, anchor: .bottom) }
+                        .onChange(of: lines.last?.id) { _, last in
+                            if LiveFollow.shared.atBottom { proxy.scrollTo(last, anchor: .bottom) }
+                        }
+                    }
                     if let status = LiveTranscriber.shared.status {
                         Text("Live transcript \(status)").font(.caption).foregroundStyle(.orange)
                     }
@@ -427,6 +493,14 @@ struct LiveTranscriptView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
+
+/// Whether the live transcript in the menu is scrolled to its end. A shared object, not `@State`, whose macro plugin
+/// the Command Line Tools lack; there is one menu, so one value is enough.
+@MainActor
+final class LiveFollow {
+    static let shared = LiveFollow()
+    var atBottom = true
 }
 
 /// The pinned live transcript: a large translucent panel over all windows, on every desktop and over full-screen

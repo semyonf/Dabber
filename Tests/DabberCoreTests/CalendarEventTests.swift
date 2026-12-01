@@ -37,3 +37,19 @@ private func pick(_ events: [CalendarEvent]) -> String { CalendarEvent.pickTitle
     #expect(pick([event("  ", -1, 30), event(" Sync  ", 10, 40)]) == "Sync")
     #expect(pick([event("", -1, 30)]) == "")
 }
+
+@Test func theOngoingMeetingSkipsAllDayDeclinedAndWhatIsNotOn() {
+    #expect(CalendarEvent.ongoingMeeting([event("Call", -5, 25)], at: now)?.title == "Call")
+    #expect(CalendarEvent.ongoingMeeting([event("Soon", 5, 35), event("Over", -30, 0)], at: now) == nil)
+    #expect(CalendarEvent.ongoingMeeting([event("Holiday", -600, 800, allDay: true)], at: now) == nil)
+    let declined = CalendarEvent(title: "Sync", start: now.addingTimeInterval(-60), end: now.addingTimeInterval(600), isDeclined: true)
+    #expect(CalendarEvent.ongoingMeeting([declined], at: now) == nil)
+    #expect(CalendarEvent.ongoingMeeting([event("Long", -60, 60), event("Sync", -2, 30)], at: now)?.title == "Sync")
+}
+
+@Test func theCalendarNameGoesBeforeTheTitle() {
+    let work = CalendarEvent(title: " Standup ", calendar: " Work ", start: now.addingTimeInterval(-60), end: now.addingTimeInterval(600))
+    #expect(pick([work]) == "Work - Standup")
+    let blank = CalendarEvent(title: "Standup", calendar: "  ", start: now.addingTimeInterval(-60), end: now.addingTimeInterval(600))
+    #expect(pick([blank]) == "Standup")
+}

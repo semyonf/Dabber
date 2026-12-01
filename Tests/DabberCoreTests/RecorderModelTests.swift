@@ -51,6 +51,16 @@ private final class FakeEngine: RecordingEngine, @unchecked Sendable {
     func removeMark(id: Int) -> [Mark] { editMarks { $0.removeMark(id: id) } }
     func setTitle(_ title: String) { _ = editMarks { $0.title = title } }
 
+    var shots: [Int] = []
+
+    func setMarkShot(id: Int, offsetNanos: UInt64, png: Data) throws -> Bool {
+        guard phase == .recording, let i = manifest.marks.firstIndex(where: { $0.id == id && $0.offsetNanos == offsetNanos })
+        else { return false }
+        manifest.marks[i].shot = "screenshots/\(id).png"
+        shots.append(id)
+        return true
+    }
+
     func addFrame(atNanos: UInt64, data: Data) throws -> Bool {
         guard phase == .recording else { return false }
         frames.withLock { $0.append(atNanos) }
@@ -65,7 +75,7 @@ private final class FakeEngine: RecordingEngine, @unchecked Sendable {
 
     func status(at now: Date) -> RecorderStatus {
         RecorderStatus(phase: phase, elapsedSeconds: 61, sources: snapshots, sessionDir: phase == .recording ? dir : nil, lastError: lastError,
-            diskWarning: diskWarning, backup: backupState)
+            diskWarning: diskWarning, backup: backupState, marks: phase == .recording ? manifest.marks : [])
     }
 }
 
@@ -293,6 +303,35 @@ private func model(_ engine: FakeEngine, enabled: Set<String> = ["computer"], fi
     e.snapshots = [SourceSnapshot(spec: SourceSpec(kind: .computer, uid: nil, name: "Computer audio"), status: .running, levelDb: -90, silent: true)]
     m.tick()
     #expect(m.warning == "Mac audio: no signal for 10 s")
+}
+
+@MainActor @Test func aMicGivingOnlyZerosIsNamedAndTheCallIsLostUntilAnotherMicHasSound() {
+    let e = FakeEngine()
+    let m = model(e, enabled: ["computer", "ap", "usb"])
+    e.phase = .recording
+    let mac = SourceSnapshot(
+        spec: SourceSpec(kind: .computer, uid: nil, name: "Computer audio"), status: .running, levelDb: -12, silent: false)
+    let ap = SourceSpec(kind: .mic, uid: "ap", name: "AirPods")
+    let usbMic = SourceSpec(kind: .mic, uid: "usb", name: "USB")
+    e.snapshots = [
+        mac,
+        SourceSnapshot(spec: ap, status: .running, levelDb: -160, silent: true, zeros: true),
+        SourceSnapshot(spec: usbMic, status: .waitingForDevice, levelDb: -160, silent: false),
+    ]
+    m.tick()
+    #expect(m.micLost)
+    #expect(m.warning?.contains(
+        "AirPods: only zeros for 15 s, macOS passes no sound (Control Center > Mic Mode: try Standard)") == true)
+    #expect(m.warning?.contains("AirPods: no signal") == false)
+    e.snapshots[2] = SourceSnapshot(spec: usbMic, status: .running, levelDb: -30, silent: false)
+    m.tick()
+    #expect(!m.micLost)
+    #expect(m.warning?.contains("AirPods: only zeros") == true)
+    e.snapshots[1] = SourceSnapshot(spec: ap, status: .running, levelDb: -40, silent: false)
+    e.snapshots[2] = SourceSnapshot(spec: usbMic, status: .waitingForDevice, levelDb: -160, silent: false)
+    m.tick()
+    #expect(!m.micLost)
+    #expect(m.warning?.contains("only zeros") != true)
 }
 
 @MainActor @Test func startUsesEnabledAvailableRows() async {
@@ -677,6 +716,24 @@ private func model(_ engine: FakeEngine, enabled: Set<String> = ["computer"], fi
     #expect(saved.last == ["usb": "USB"])
 }
 
+@MainActor @Test func reenablingAMicUnpluggedDuringTheSessionKeepsItsName() async {
+    let e = FakeEngine()
+    let catalog = FakeCatalog(devices: [airpods, usb])
+    let saved = Saved<[String: String]>()
+    let m = RecorderModel(
+        engine: e, catalog: catalog, enabledIDs: ["computer", "ap"], persist: { _ in },
+        persistNames: { saved.values.append($0) }, finalize: { dir, _ in dir })
+    m.refreshDevices()
+    await m.startStop()
+    catalog.devices = [usb]
+    m.refreshDevices()
+    m.toggle("ap")
+    m.toggle("ap")
+    await m.startStop()
+    #expect(m.rows.map(\.title) == ["Mac audio", "USB", "AirPods (not connected)"])
+    #expect(saved.values.last == ["ap": "AirPods"])
+}
+
 @Test func elapsedFormatting() {
     #expect(RecorderModel.format(seconds: 0) == "0:00")
     #expect(RecorderModel.format(seconds: 65) == "1:05")
@@ -693,10 +750,12 @@ private final class FakeHostClock: @unchecked Sendable {
 }
 
 @MainActor
-private func markModel(_ engine: FakeEngine, _ clock: FakeHostClock) async -> RecorderModel {
+private func markModel(
+    _ engine: FakeEngine, _ clock: FakeHostClock, screen: (any ScreenGrabber)? = nil
+) async -> RecorderModel {
     let m = RecorderModel(
         engine: engine, catalog: FakeCatalog(devices: [airpods]), enabledIDs: ["computer"], persist: { _ in },
-        finalize: { dir, _ in dir }, clock: { clock.now })
+        finalize: { dir, _ in dir }, screen: screen, clock: { clock.now })
     m.refreshDevices()
     await m.startStop()
     return m
@@ -767,6 +826,15 @@ private func markModel(_ engine: FakeEngine, _ clock: FakeHostClock) async -> Re
     #expect(!m.canMark)
     m.mark()
     #expect(e.manifest.marks.count == 1)
+}
+
+@MainActor @Test func aMarkTheEngineAddsShowsUpInTheList() async {
+    let e = FakeEngine()
+    let m = await markModel(e, FakeHostClock())
+    let mark = e.manifest.addMark(atNanos: 4_000_000_000)
+    e.manifest.setMarkText(id: mark.id, "AirPods → USB (backup)")
+    m.tick()
+    #expect(m.markRows == [RecorderModel.MarkRow(id: 1, time: "0:03", title: "AirPods → USB (backup)")])
 }
 
 private final class FakeCalendar: CalendarSource, @unchecked Sendable {
@@ -877,13 +945,51 @@ private struct StillScreen: ScreenGrabber {
     func grab(_ target: ScreenTarget) async throws -> ScreenGrab { ScreenGrab(image: screen(), display: 1) }
 }
 
+private struct BrokenScreen: ScreenGrabber {
+    func allowed() -> Bool { true }
+    func grab(_ target: ScreenTarget) async throws -> ScreenGrab { throw GrabFailed() }
+}
+
+private struct GrabFailed: Error, CustomStringConvertible {
+    var description: String { "display asleep" }
+}
+
+@MainActor @Test func aMarkTakesAScreenshotThatTheModelShowsAfterATick() async {
+    let e = FakeEngine()
+    let m = await markModel(e, FakeHostClock(), screen: StillScreen())
+    m.mark()
+    await m.shooting?.value
+    #expect(e.shots == [1])
+    m.tick()
+    #expect(m.marks.map(\.shot) == ["screenshots/1.png"])
+    #expect(m.warning?.contains("Screen") != true)
+}
+
+@MainActor @Test func aScreenshotThatFailsLeavesTheMarkAndWarnsUntilOneWorks() async {
+    let e = FakeEngine()
+    let clock = FakeHostClock()
+    let denied = await markModel(e, clock, screen: StillScreen(permitted: false))
+    denied.mark()
+    await denied.shooting?.value
+    #expect(denied.marks.count == 1)
+    #expect(denied.warning?.hasSuffix("; Screen: no permission (Privacy & Security > Screen & System Audio Recording)") == true)
+    let broken = await markModel(FakeEngine(), clock, screen: BrokenScreen())
+    broken.mark()
+    await broken.shooting?.value
+    #expect(broken.warning?.hasSuffix("; Screen: display asleep") == true)
+    await broken.startStop()
+    #expect(broken.warning?.contains("Screen") != true)
+    #expect(e.shots.isEmpty)
+}
+
 @MainActor
 private func slidesModel(
-    _ engine: FakeEngine, on: Bool, permitted: Bool = true, persist: @escaping @Sendable (Bool) -> Void = { _ in }
+    _ engine: FakeEngine, on: Bool, permitted: Bool = true, enabledIDs: Set<String> = ["computer", "ap"],
+    persist: @escaping @Sendable (Bool) -> Void = { _ in }
 ) -> (RecorderModel, SlideRecorder) {
     let slides = SlideRecorder(grabber: StillScreen(permitted: permitted), interval: .milliseconds(5))
     let m = RecorderModel(
-        engine: engine, catalog: FakeCatalog(devices: [airpods]), enabledIDs: ["computer", "ap"], persist: { _ in },
+        engine: engine, catalog: FakeCatalog(devices: [airpods]), enabledIDs: enabledIDs, persist: { _ in },
         finalize: { dir, _ in dir }, slides: slides, slidesOn: on, persistSlides: persist)
     m.refreshDevices()
     return (m, slides)
@@ -912,6 +1018,26 @@ private func slidesModel(
     #expect(slides.status == nil)
     #expect(m.isRecording)
     await m.startStop()
+}
+
+@MainActor @Test func slidesWithoutMacAudioAreFlaggedOnlyWhileRecording() async {
+    let (m, _) = slidesModel(FakeEngine(), on: true, enabledIDs: ["ap"])
+    #expect(!m.slidesWithoutMacAudio)
+    await m.startStop()
+    #expect(m.slidesWithoutMacAudio)
+    await m.startStop()
+    #expect(!m.slidesWithoutMacAudio)
+}
+
+@MainActor @Test func slidesWithMacAudioOrNoSlidesAreNotFlagged() async {
+    let (withMac, _) = slidesModel(FakeEngine(), on: true)
+    await withMac.startStop()
+    #expect(!withMac.slidesWithoutMacAudio)
+    let (noSlides, _) = slidesModel(FakeEngine(), on: false, enabledIDs: ["ap"])
+    await noSlides.startStop()
+    #expect(!noSlides.slidesWithoutMacAudio)
+    await withMac.startStop()
+    await noSlides.startStop()
 }
 
 @MainActor @Test func screenTargetIsSavedAndCanChangeWhileRecording() async {
@@ -958,7 +1084,7 @@ private func slidesModel(
     m.speechLoadStoppedDabber()
     #expect(!m.transcribeOn)
     #expect(saved == [false])
-    #expect(m.warning == "Transcribe turned off: the speech model stopped Dabber while loading. Turn it on to try again.")
+    #expect(m.warning == "Transcribe turned off: a speech model stopped Dabber while loading. Turn it on to try again.")
     m.menuClosed()
     #expect(m.warning == nil)
 }
@@ -1139,6 +1265,7 @@ private final class SlowStopEngine: RecordingEngine, @unchecked Sendable {
     func setMarkText(id: Int, _ text: String) -> [Mark] { [] }
     func removeMark(id: Int) -> [Mark] { [] }
     func addFrame(atNanos: UInt64, data: Data) throws -> Bool { false }
+    func setMarkShot(id: Int, offsetNanos: UInt64, png: Data) throws -> Bool { false }
 }
 
 private final class Count: @unchecked Sendable {
@@ -1475,4 +1602,70 @@ private func absentAirPodsModel(_ e: FakeEngine) async -> RecorderModel {
 @MainActor @Test func aSubtitlesFailureIsAProblem() {
     let report = FinalizeReport(totalFrames: 1, gaps: [], driftMillis: [:], resampled: [], subtitlesError: "-16364")
     #expect(RecorderModel.problems(report) == ["Subtitles left out of the video: -16364"])
+}
+
+@MainActor @Test func anOngoingMeetingWithoutARecordingIsFlaggedUntilItIsRecorded() async {
+    let e = FakeEngine()
+    let start = Date().addingTimeInterval(-120)
+    let calendar = FakeCalendar { _ in [CalendarEvent(title: "Sync", start: start, end: start.addingTimeInterval(1_800))] }
+    let m = RecorderModel(
+        engine: e, catalog: FakeCatalog(devices: [airpods]), enabledIDs: ["computer"], persist: { _ in },
+        finalize: { dir, _ in dir }, calendar: calendar)
+    m.refreshDevices()
+    #expect(!m.meetingNotRecorded)
+    await m.checkCalendar()
+    #expect(m.meetingNotRecorded)
+    #expect(m.meeting?.title == "Sync")
+    await m.startStop()
+    #expect(!m.meetingNotRecorded)
+    await m.startStop()
+    await m.checkCalendar()
+    #expect(!m.meetingNotRecorded)
+    await m.finishPending()
+}
+
+/// EventKit waits on the user at the first-launch permission prompt; the 30 s checks must not pile up behind it.
+private final class GatedCalendar: CalendarSource, @unchecked Sendable {
+    let calls = Mutex(0)
+    let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+
+    func events(from start: Date, to end: Date) async -> [CalendarEvent] {
+        calls.withLock { $0 += 1 }
+        await withCheckedContinuation { c in gate.withLock { $0 = c } }
+        return [CalendarEvent(title: "Sync", start: start.addingTimeInterval(-60), end: start.addingTimeInterval(1_800))]
+    }
+}
+
+@MainActor @Test func aCalendarCheckWaitingOnEventKitIsNotJoinedByAnother() async {
+    let calendar = GatedCalendar()
+    let m = RecorderModel(
+        engine: FakeEngine(), catalog: FakeCatalog(devices: [airpods]), enabledIDs: ["computer"], persist: { _ in },
+        calendar: calendar)
+    let first = Task { await m.checkCalendar() }
+    while calendar.gate.withLock({ $0 == nil }) { await Task.yield() }
+    await m.checkCalendar()
+    await m.checkCalendar()
+    #expect(calendar.calls.withLock { $0 } == 1)
+    calendar.gate.withLock { $0?.resume(); $0 = nil }
+    await first.value
+    #expect(m.meetingNotRecorded)
+    let next = Task { await m.checkCalendar() }
+    while calendar.gate.withLock({ $0 == nil }) { await Task.yield() }
+    #expect(calendar.calls.withLock { $0 } == 2)
+    calendar.gate.withLock { $0?.resume(); $0 = nil }
+    await next.value
+}
+
+@MainActor @Test func noMeetingOrADeclinedOneIsNotFlagged() async {
+    let calendar = FakeCalendar { now in
+        [CalendarEvent(title: "Sync", start: now.addingTimeInterval(-120), end: now.addingTimeInterval(1_800), isDeclined: true)]
+    }
+    let m = RecorderModel(
+        engine: FakeEngine(), catalog: FakeCatalog(devices: [airpods]), enabledIDs: ["computer"], persist: { _ in },
+        calendar: calendar)
+    await m.checkCalendar()
+    #expect(!m.meetingNotRecorded)
+    let empty = model(FakeEngine())
+    await empty.checkCalendar()
+    #expect(!empty.meetingNotRecorded)
 }

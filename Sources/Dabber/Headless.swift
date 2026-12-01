@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import Foundation
 import DabberCore
@@ -277,11 +278,13 @@ enum Headless {
             }
             // offline: the recording still goes out, without a transcript
             do { try ParakeetSpeech.shared.prepareNow() } catch { log.line("SPEECH \(error.localizedDescription)") }
-            let report = try Finalizer.run(stopped, speech: ParakeetSpeech.shared.transcribe)
+            do { try VoiceSplitter.shared.prepareNow() } catch { log.line("VOICES \(error.localizedDescription)") }
+            let report = try Finalizer.run(stopped, speech: ParakeetSpeech.shared.transcribe, voices: VoiceSplitter.shared.split)
             log.line("FINALIZED total=\(report.totalFrames) gaps=\(report.gaps.count) resampled=\(report.resampled.count)"
                 + (report.slidesError.map { " slidesError=\($0)" } ?? "")
                 + (report.transcriptError.map { " transcriptError=\($0)" } ?? "")
-                + (report.subtitlesError.map { " subtitlesError=\($0)" } ?? ""))
+                + (report.subtitlesError.map { " subtitlesError=\($0)" } ?? "")
+                + (report.voicesError.map { " voicesError=\($0)" } ?? ""))
             let named = try Finalizer.rename(stopped)
             log.line("NAMED \(named.path)")
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -294,6 +297,22 @@ enum Headless {
             for line in Transcript.lines(words, speaker: Transcript.me) {
                 log.line("\(line.startMillis)\t\(line.endMillis)\t\(line.text)")
             }
+            return 0
+        case "--split-voices":
+            guard args.count == 2 else { return 64 }
+            let url = URL(fileURLWithPath: args[1])
+            let file = try AVAudioFile(forReading: url)
+            let seconds = Double(file.length) / file.fileFormat.sampleRate
+            var start = Date()
+            try VoiceSplitter.shared.prepareNow()
+            log.line(String(format: "LOADED in %.1f s", Date().timeIntervalSince(start)))
+            start = Date()
+            let turns = try VoiceSplitter.shared.split(url)
+            let elapsed = Date().timeIntervalSince(start)
+            for turn in turns { log.line("\(turn.startMillis)\t\(turn.endMillis)\t\(turn.voice)") }
+            log.line(String(
+                format: "VOICES %d turns=%d audio=%.0f s elapsed=%.1f s (%.1f s per hour)", Set(turns.map(\.voice)).count,
+                turns.count, seconds, elapsed, elapsed * 3_600 / max(seconds, 1)))
             return 0
         default:
             log.line("unknown command: \(args.joined(separator: " "))")

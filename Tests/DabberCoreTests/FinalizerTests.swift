@@ -19,8 +19,8 @@ private func writeCAF(_ url: URL, samples: [Float], channels: Int) throws {
     ExtAudioFileDispose(ref!)
 }
 
-private func sine(frames: Int, channels: Int, amplitude: Float = 0.5) -> [Float] {
-    (0..<(frames * channels)).map { i in amplitude * Float(sin(Double(i / channels) / 48_000 * 2 * .pi * 440)) }
+private func sine(frames: Int, channels: Int, amplitude: Float = 0.5, hz: Double = 440) -> [Float] {
+    (0..<(frames * channels)).map { i in amplitude * Float(sin(Double(i / channels) / 48_000 * 2 * .pi * hz)) }
 }
 
 private func rms(_ url: URL, from: Int, frames: Int) throws -> Float {
@@ -51,8 +51,9 @@ private func makeSession() throws -> URL {
         ], restarts: [], overruns: 0),
     ]
     try m.save(to: dir)
-    try writeCAF(dir.appendingPathComponent("mic - A.seg000.caf"), samples: sine(frames: 48_000, channels: 1), channels: 1)
-    try writeCAF(dir.appendingPathComponent("mic - A.seg001.caf"), samples: sine(frames: 24_000, channels: 1), channels: 1)
+    // 660 Hz against 440 Hz in Mac audio, so the mic is never taken for an echo of it.
+    try writeCAF(dir.appendingPathComponent("mic - A.seg000.caf"), samples: sine(frames: 48_000, channels: 1, hz: 660), channels: 1)
+    try writeCAF(dir.appendingPathComponent("mic - A.seg001.caf"), samples: sine(frames: 24_000, channels: 1, hz: 660), channels: 1)
     try writeCAF(dir.appendingPathComponent("computer audio.seg000.caf"), samples: sine(frames: 144_000, channels: 2, amplitude: 0.25), channels: 2)
     return dir
 }
@@ -65,7 +66,7 @@ extension FinalizerTests {
         let report = try Finalizer.run(dir)
         #expect(report.totalFrames == 144_000)
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-        #expect(names == ["computer audio.m4a", "mic - A.m4a", "mix.m4a", "session.json"])
+        #expect(names == ["README.md", "computer audio.m4a", "mic - A.m4a", "mix.m4a", "session.json"])
         for n in ["computer audio.m4a", "mic - A.m4a", "mix.m4a"] {
             #expect(try AVAudioFile(forReading: dir.appendingPathComponent(n)).length == 144_000, "\(n)")
         }
@@ -77,6 +78,17 @@ extension FinalizerTests {
         #expect(report.driftMillis["mic - A.seg000.caf"] == 0)
         #expect(report.resampled.isEmpty)
         #expect(try SessionManifest.load(from: dir).finalize == report)
+    }
+
+    @Test func aMicTrackOfOnlyZerosIsReportedWhetherCleanedOrNot() throws {
+        for clean in [false, true] {
+            let dir = try makeSession()
+            let zeros = [Float](repeating: 0, count: 48_000)
+            try writeCAF(dir.appendingPathComponent("mic - A.seg000.caf"), samples: zeros, channels: 1)
+            try writeCAF(dir.appendingPathComponent("mic - A.seg001.caf"), samples: Array(zeros.prefix(24_000)), channels: 1)
+            #expect(try Finalizer.run(dir, cleanMics: clean).zeroMics == ["mic - A"], "clean: \(clean)")
+            #expect(try Finalizer.run(try makeSession(), cleanMics: clean).zeroMics == nil, "clean: \(clean)")
+        }
     }
 
     @Test func recoveryFinalizesFoldersWithCAFsButNoMix() throws {
@@ -241,7 +253,7 @@ extension FinalizerTests {
         #expect(report.totalFrames == 96_000)
         #expect(report.gaps.isEmpty)
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-        #expect(names == ["computer audio.m4a", "mic - AirPods.m4a", "mix.m4a", "session.json"])
+        #expect(names == ["README.md", "computer audio.m4a", "mic - AirPods.m4a", "mix.m4a", "session.json"])
         let mic = dir.appendingPathComponent("mic - AirPods.m4a")
         #expect(try AVAudioFile(forReading: mic).length == 96_000)
         #expect(try rms(mic, from: 40_000, frames: 4_800) < 0.01)
@@ -260,7 +272,7 @@ extension FinalizerTests {
         let report = try Finalizer.run(dir)
         #expect(report.totalFrames == 0)
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-        #expect(names == ["mic - AirPods.m4a", "mix.m4a", "session.json"])
+        #expect(names == ["README.md", "mic - AirPods.m4a", "mix.m4a", "session.json"])
         #expect(try AVAudioFile(forReading: dir.appendingPathComponent("mix.m4a")).length == 0)
         #expect(try SessionManifest.load(from: dir).finalize == report)
     }
@@ -490,7 +502,7 @@ extension FinalizerTests {
         try m.save(to: dir)
         try Finalizer.run(dir)
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-        #expect(names == ["computer audio.m4a", "marks.txt", "mic - A.m4a", "mix.m4a", "session.json"])
+        #expect(names == ["README.md", "computer audio.m4a", "marks.txt", "mic - A.m4a", "mix.m4a", "session.json"])
         for n in ["computer audio.m4a", "mic - A.m4a", "mix.m4a"] {
             let url = dir.appendingPathComponent(n)
             #expect(try await chapterList(url) == ["0.000 Start", "1.000 про деньги", "2.500 Mark 1"], "\(n)")
@@ -540,10 +552,21 @@ extension FinalizerTests {
         #expect(out.path == root.appendingPathComponent(name).path)
         #expect(!FileManager.default.fileExists(atPath: dir.path))
         let names = Set(try FileManager.default.contentsOfDirectory(atPath: out.path))
-        #expect(names == ["computer audio.m4a", "mic - A.m4a", name + ".m4a", "session.json"])
+        #expect(names == ["README.md", "computer audio.m4a", "mic - A.m4a", name + ".m4a", "session.json"])
         #expect(try await titleTag(out.appendingPathComponent(name + ".m4a")) == name)
         #expect(try await chapterList(out.appendingPathComponent(name + ".m4a")).isEmpty)
         #expect(try await titleTag(out.appendingPathComponent("mic - A.m4a")) == nil)
+    }
+
+    @Test func finishWritesTheGuideWithTheNamesTheFilesEndUpWith() throws {
+        let (_, dir) = try namedSession("Sync")
+        let name = SessionNaming.sessionName(startedAt, title: "Sync")
+        let out = try Finalizer.finish(dir)
+        let guide = try String(contentsOf: out.appendingPathComponent(Guide.file), encoding: .utf8)
+        #expect(guide.hasPrefix("# \(name)\n"))
+        #expect(guide.contains("- `\(name).m4a`: the mix of all tracks below, stereo."))
+        #expect(guide.contains("- `mic - A.m4a`: a microphone of the person who recorded, mono."))
+        #expect(guide.contains("- `mic - A.m4a` is silent from 00:00:01 for 0:00:01: the source delivered no sound."))
     }
 
     @Test func takenNamesGetANumberAndASessionKeepsItsOwnNumber() throws {
@@ -790,7 +813,7 @@ extension FinalizerTests {
         let name = SessionNaming.sessionName(startedAt, title: "Demo")
         #expect(try SessionManifest.load(from: out).finalize?.slidesError == nil)
         let names = Set(try FileManager.default.contentsOfDirectory(atPath: out.path))
-        #expect(names == ["computer audio.m4a", "marks.txt", "mic - A.m4a", name + ".m4a", name + ".mp4", "session.json"])
+        #expect(names == ["README.md", "computer audio.m4a", "marks.txt", "mic - A.m4a", name + ".m4a", name + ".mp4", "session.json"])
         let video = out.appendingPathComponent(name + ".mp4")
         #expect(try audioBytes(video) == audioBytes(out.appendingPathComponent(name + ".m4a")))
         #expect(try await chapterList(video) == ["0.000 Start", "1.000 Mark 1"])
@@ -805,7 +828,7 @@ extension FinalizerTests {
         let name = SessionNaming.sessionName(startedAt, title: "Broken")
         #expect(try SessionManifest.load(from: out).finalize?.slidesError == "500000000.heic: could not decode frame")
         let names = Set(try FileManager.default.contentsOfDirectory(atPath: out.path))
-        #expect(names == ["computer audio.m4a", "frames", "mic - A.m4a", name + ".m4a", "session.json"])
+        #expect(names == ["README.md", "computer audio.m4a", "frames", "mic - A.m4a", name + ".m4a", "session.json"])
         #expect(try AVAudioFile(forReading: out.appendingPathComponent(name + ".m4a")).length == 144_000)
     }
 
@@ -820,7 +843,7 @@ extension FinalizerTests {
         try addFrames(dir, [(0.5, try Frames.heic(screen()))])
         #expect(try Finalizer.run(dir).totalFrames == 0)
         let names = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
-        #expect(names == ["frames", "mic - AirPods.m4a", "mix.m4a", "session.json"])
+        #expect(names == ["README.md", "frames", "mic - AirPods.m4a", "mix.m4a", "session.json"])
     }
 }
 
@@ -1077,10 +1100,23 @@ extension FinalizerTests {
         try FileManager.default.moveItem(at: try makeSession(), to: work.appendingPathComponent("crashed"))
         let failure = Delivery.recover(
             Finalizer.sessionFolders(root: work), work: work, output: out,
-            speech: { _ in [SpokenWord(startMillis: 500, endMillis: 1_500, text: "Привет")] })
+            speech: { _ in [SpokenWord(startMillis: 500, endMillis: 1_500, text: "Привет")] },
+            voices: { _ in [SpeakerTurn(startMillis: 0, endMillis: 3_000, voice: 0)] })
         #expect(failure == nil)
         let name = SessionNaming.sessionName(startedAt, title: "")
-        #expect(FileManager.default.fileExists(atPath: out.appendingPathComponent(name).appendingPathComponent(Transcript.textFile).path))
+        let text = try String(contentsOf: out.appendingPathComponent(name).appendingPathComponent(Transcript.textFile), encoding: .utf8)
+        #expect(text.contains("Собеседник: Привет"))
+    }
+
+    @Test func finishAndDeliverSplitsVoices() throws {
+        let (_, dir) = try namedSession("Sync")
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("out-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let done = try Delivery.finishAndDeliver(
+            dir, output: out, speech: { _ in [SpokenWord(startMillis: 500, endMillis: 1_500, text: "Привет")] },
+            voices: { _ in [SpeakerTurn(startMillis: 0, endMillis: 3_000, voice: 0)] })
+        let text = try String(contentsOf: done.appendingPathComponent(Transcript.textFile), encoding: .utf8)
+        #expect(text.contains("Собеседник: Привет"))
     }
 
     @Test func aTrackThatNeverConnectedIsNotTranscribed() throws {
@@ -1102,6 +1138,68 @@ extension FinalizerTests {
             return []
         })
         #expect(asked.names == ["computer audio.m4a"])
+    }
+}
+
+extension FinalizerTests {
+    private static let macWords = [SpokenWord(startMillis: 100, endMillis: 600, text: "Начнём"),
+                                   SpokenWord(startMillis: 1_600, endMillis: 1_900, text: "Да")]
+
+    /// Mac audio says two words a second apart; the mic says nothing.
+    private func runWithVoices(_ voices: @escaping SplitVoices, mac: [SpokenWord] = macWords) throws -> (report: FinalizeReport, text: String?) {
+        let dir = try makeSession()
+        let report = try Finalizer.run(dir, speech: { url in url.lastPathComponent.hasPrefix("mic") ? [] : mac }, voices: voices)
+        #expect(try SessionManifest.load(from: dir).finalize == report)
+        return (report, try? String(contentsOf: dir.appendingPathComponent(Transcript.textFile), encoding: .utf8))
+    }
+
+    @Test func voicesAreNumberedInTheOrderTheReaderMeetsThem() throws {
+        let asked = Asked()
+        let result = try runWithVoices { url in
+            asked.names.append(url.lastPathComponent)
+            return [SpeakerTurn(startMillis: 0, endMillis: 1_000, voice: 5), SpeakerTurn(startMillis: 1_000, endMillis: 3_000, voice: 2)]
+        }
+        #expect(asked.names == ["computer audio.m4a"])
+        #expect(result.text == "[00:00:00] Собеседник 1: Начнём\n[00:00:01] Собеседник 2: Да\n")
+        #expect(result.report.voicesError == nil)
+    }
+
+    @Test func oneVoiceIsCalledSobesednik() throws {
+        let result = try runWithVoices { _ in [SpeakerTurn(startMillis: 0, endMillis: 3_000, voice: 0)] }
+        #expect(result.text == "[00:00:00] Собеседник: Начнём\n[00:00:01] Собеседник: Да\n")
+    }
+
+    @Test func aFailedVoiceSplitKeepsSobesednikiAndIsReportedApart() throws {
+        struct Boom: Error, CustomStringConvertible { var description: String { "no voice model" } }
+        let result = try runWithVoices { _ in throw Boom() }
+        #expect(result.text == "[00:00:00] Собеседники: Начнём\n[00:00:01] Собеседники: Да\n")
+        #expect(result.report.voicesError == "no voice model")
+        #expect(result.report.transcriptError == nil)
+    }
+
+    @Test func noWordInsideAVoiceTurnCountsAsAFailedSplit() throws {
+        let result = try runWithVoices { _ in [SpeakerTurn(startMillis: 2_500, endMillis: 3_000, voice: 0)] }
+        #expect(result.text == "[00:00:00] Собеседники: Начнём\n[00:00:01] Собеседники: Да\n")
+        #expect(result.report.voicesError == "no word inside a voice turn")
+    }
+
+    @Test func voicesAreNotSplitWithoutMacWords() throws {
+        struct Boom: Error, CustomStringConvertible { var description: String { "speech broke" } }
+        let asked = Asked()
+        let split: SplitVoices = { url in
+            asked.names.append(url.lastPathComponent)
+            return []
+        }
+        let silent = try runWithVoices(split, mac: [])
+        #expect(silent.report.voicesError == nil)
+        let dir = try makeSession()
+        let failed = try Finalizer.run(dir, speech: { url in
+            if url.lastPathComponent.hasPrefix("mic") { return [] }
+            throw Boom()
+        }, voices: split)
+        #expect(failed.transcriptError == "computer audio: speech broke")
+        #expect(failed.voicesError == nil)
+        #expect(asked.names.isEmpty)
     }
 }
 

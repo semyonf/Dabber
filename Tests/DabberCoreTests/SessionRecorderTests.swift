@@ -141,6 +141,28 @@ private let specs = [
         #expect(try SessionManifest.load(from: dir).marks.count == 1)
     }
 
+    @Test func aScreenshotIsNamedByMarkTimeAndGoesWithItsMark() throws {
+        let (r, _) = try recorder()
+        let dir = try r.start(specs: specs)
+        let start = try SessionManifest.load(from: dir).sessionStartNanos
+        r.addMark(atNanos: start + 3_723_000_000_000)
+        r.addMark(atNanos: start + 3_723_400_000_000)
+        #expect(try r.setMarkShot(id: 1, offsetNanos: 3_723_000_000_000, png: Data([1])))
+        #expect(try r.setMarkShot(id: 2, offsetNanos: 3_723_400_000_000, png: Data([2])))
+        #expect(try SessionManifest.load(from: dir).marks.map(\.shot)
+            == ["screenshots/01-02-03.png", "screenshots/01-02-03 2.png"])
+        #expect(try Data(contentsOf: dir.appendingPathComponent("screenshots/01-02-03 2.png")) == Data([2]))
+        // A mark has one screenshot, and a late one for a removed mark must not land on a new mark with its id.
+        #expect(try !r.setMarkShot(id: 1, offsetNanos: 3_723_000_000_000, png: Data([3])))
+        r.removeMark(id: 2)
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("screenshots/01-02-03 2.png").path))
+        r.addMark(atNanos: start + 5_000_000_000)
+        #expect(try !r.setMarkShot(id: 2, offsetNanos: 3_723_400_000_000, png: Data([2])))
+        #expect(try SessionManifest.load(from: dir).marks.map(\.shot) == ["screenshots/01-02-03.png", nil])
+        _ = r.stop()
+        #expect(try !r.setMarkShot(id: 2, offsetNanos: 5_000_000_000, png: Data([4])))
+    }
+
     @Test func titleNamesTheFolderAndEditsAreSavedAtOnce() throws {
         let (r, root) = try recorder()
         let date = Date(timeIntervalSince1970: 1_800_000_000)

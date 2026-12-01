@@ -76,7 +76,7 @@ public class CaptureSource: @unchecked Sendable {
     var restartDelay = 0.5
     var formatRestartDelay = 0.1
     var retryDelay = 2.0
-    private let ring: RingBuffer
+    let ring: RingBuffer
     private let hooks: CaptureHooks
     private var stopIO: CaptureHooks.Stop?
     private var stopWatcher: CaptureHooks.Stop?
@@ -84,6 +84,10 @@ public class CaptureSource: @unchecked Sendable {
     private var kinds: [AudioObjectID: WatchedObject] = [:]
     private var pendingRestart: DispatchWorkItem?
     private var attempts = 0
+    /// Format mismatches since a segment last recorded audio, and how many segments had audio at the last one.
+    /// See `formatMismatch()`.
+    private var mismatches = 0
+    private var audioSegments = 0
     private var wanted = false
     private var paused = false
     private let statusValue = Mutex<SourceStatus>(.stopped)
@@ -94,12 +98,14 @@ public class CaptureSource: @unchecked Sendable {
         self.hooks = hooks
         ring = RingBuffer(slotCount: 256, slotBytes: 32_768)
         writer = TrackWriter(dir: dir, baseName: baseName, channels: channels, ring: ring)
-        writer.onFormatMismatch = { [weak self] in self?.requestRestart(reason: "buffer size mismatch") }
+        writer.onFormatMismatch = { [weak self] in self?.formatMismatch() }
     }
 
     func openDevice() throws -> OpenedDevice { fatalError("subclass responsibility") }
     func closeDevice() {}
     func deviceIsPresent() -> Bool { true }
+    /// Why the source failed when its buffers keep disagreeing with the format it opened with.
+    func mismatchFailure() -> String { "its buffers do not match its format" }
 
     public var status: SourceStatus { statusValue.withLock { $0 } }
     public var restarts: [RestartEvent] { queue.sync { restartEvents } }
@@ -154,8 +160,16 @@ public class CaptureSource: @unchecked Sendable {
         }
     }
 
+    /// An `openDevice` that throws may already hold something, such as the process tap and aggregate that
+    /// ComputerAudioSource creates before it reads the aggregate's streams, so `closeDevice` runs then too.
     private func startLocked(reason: String) throws {
-        let opened = try openDevice()
+        let opened: OpenedDevice
+        do {
+            opened = try openDevice()
+        } catch {
+            closeDevice()
+            throw error
+        }
         do {
             try writer.openSegment(format: opened.format, reason: reason)
             stopIO = try hooks.startIO(opened.device, ring)
@@ -206,12 +220,28 @@ public class CaptureSource: @unchecked Sendable {
         }
     }
 
-    private func requestRestart(reason: String) {
+    /// A restart fixes a format that changed under the source. A device that never delivers what its format
+    /// promises, such as one with several input streams, would instead restart every half second forever with a new
+    /// empty segment each time, so after `maxMismatches` in a row without recorded audio the source fails.
+    /// Audio recorded in between, in the mismatching segment or in any other since the last mismatch, starts the
+    /// count again: the writer keeps only segments with audio, and they have a start time.
+    private func formatMismatch() {
         queue.async { [self] in
-            guard !paused else { return }
-            scheduleRestart(reason: reason, after: restartDelay)
+            guard wanted, !paused else { return }
+            let recorded = writer.segments.count { $0.startNanos > 0 }
+            mismatches = recorded > audioSegments ? 1 : mismatches + 1
+            audioSegments = recorded
+            guard mismatches < Self.maxMismatches else {
+                pendingRestart?.cancel()
+                pendingRestart = nil
+                tearDown()
+                return setStatus(.failed(mismatchFailure()))
+            }
+            scheduleRestart(reason: "buffer size mismatch", after: restartDelay)
         }
     }
+
+    static let maxMismatches = 3
 
     private func scheduleRestart(reason: String, after delay: Double) {
         guard wanted else { return }

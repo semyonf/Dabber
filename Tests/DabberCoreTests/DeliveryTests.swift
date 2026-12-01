@@ -167,3 +167,21 @@ private let otherVolume = Mover(move: { _, _ in throw DeliveryError.otherVolume 
     #expect(try Delivery.adoptUnfinished(from: base.appendingPathComponent("legacy"), into: work).isEmpty)
     #expect(!FileManager.default.fileExists(atPath: work.path))
 }
+
+/// A crash after the finalizer saved its report but before it deleted the CAFs it rendered.
+@Test func pendingDeliveryDeletesTheCAFsTheReportSaysWereRenderedAndKeepsTheRest() throws {
+    let work = try temp("work"), out = try temp("out")
+    let dir = try session(in: work, folder: name)
+    var m = try SessionManifest.load(from: dir)
+    m.finalize = FinalizeReport(
+        totalFrames: 48_000, gaps: [], driftMillis: ["mic - A.seg000.caf": 0, "mic - A.seg001.caf": 0], resampled: [],
+        unreadable: ["mic - A.seg001.caf", "mic - A.seg002.caf"])
+    try m.save(to: dir)
+    for file in ["mic - A.seg000.caf", "mic - A.seg001.caf", "mic - A.seg002.caf", "mic - A.seg003.caf"] {
+        try audio.write(to: dir.appendingPathComponent(file))
+    }
+    #expect(Delivery.deliverPending(from: work, to: out) == nil)
+    #expect(try names(out.appendingPathComponent(name)) == [
+        name + ".m4a", "mic - A.seg001.caf", "mic - A.seg002.caf", "mic - A.seg003.caf", "session.json",
+    ])
+}

@@ -44,7 +44,9 @@ final class LiveScreenGrabber: ScreenGrabber {
         config.width = size.width
         config.height = size.height
         config.showsCursor = false
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        // Dabber's own windows are left out: a mark set from the menu would show the open menu over the screen.
+        let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         return ScreenGrab(image: image, display: display.displayID)
     }
