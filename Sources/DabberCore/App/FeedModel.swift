@@ -139,7 +139,11 @@ public final class FeedModel {
 
     @discardableResult
     public func refreshApps() -> Task<Void, Never> {
-        excluded = settings.excludedApps.map { AppEntry(bundleID: $0, name: apps.name(bundleID: $0)) }
+        var entries: [AppEntry] = []
+        for id in settings.excludedApps {
+            entries.append(AppEntry(bundleID: id, name: apps.name(bundleID: id)))
+        }
+        excluded = entries
         appsGeneration += 1
         let generation = appsGeneration
         let apps = self.apps, excludedIDs = settings.excludedApps, own = ownBundleID
