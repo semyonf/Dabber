@@ -21,7 +21,10 @@ private func writeMonoCAF(_ url: URL, samples: [Float]) throws {
 @Test func readsUnalignedRangeWithoutZeroFill() throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("caf-\(UUID().uuidString).caf")
     defer { try? FileManager.default.removeItem(at: url) }
-    let source = (0..<(48_000 * 3)).map { i in Float(0.25 * sin(Double(i) / 48_000 * 2 * .pi * 440)) }
+    let source: [Float] = (0..<(48_000 * 3)).map { i in
+        let phase = Double(i) / 48_000 * 2 * Double.pi * 440
+        return Float(0.25 * sin(phase))
+    }
     try writeMonoCAF(url, samples: source)
     let range = 47_584..<95_584
     let data = try CAFSegment(url: url).read(range)

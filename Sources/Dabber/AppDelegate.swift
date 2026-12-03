@@ -132,9 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if Self.cleanMicsOn { LocalVqeModel.shared.prepare() }
         let pending = Finalizer.sessionFolders(root: work)
-        Self.model.finishBeforeQuit(Task.detached(priority: .utility) {
-            await Self.recoverPending(pending, work: work, output: output)
-        })
+        Self.model.finishBeforeQuit(Self.startRecovery(pending, work: work, output: output))
         Task { @MainActor in
             Self.model.refreshDevices()
             Self.feed.refresh()
@@ -168,8 +166,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Kept out of the Task.detached closure above: Swift 6.3 fails on that closure with "pattern that the
-    // region-based isolation checker does not understand how to check".
+    // Swift 6.3.3's region-based isolation checker still fails if this task is created inside the launch callback.
+    nonisolated private static func startRecovery(_ pending: [URL], work: URL, output: URL) -> Task<Void, Never> {
+        Task.detached(priority: .utility) { await recoverPending(pending, work: work, output: output) }
+    }
+
     nonisolated private static func recoverPending(_ pending: [URL], work: URL, output: URL) async {
         ParakeetSpeech.removeStaleTempFiles()
         let speech = Self.speech

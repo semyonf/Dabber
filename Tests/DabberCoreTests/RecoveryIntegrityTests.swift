@@ -262,6 +262,9 @@ func trackWriterStoresEvery48kFrameExactly(channels: Int, int16: Bool, interleav
     compGot += [Float](repeating: 0, count: max(0, total * 2 - compGot.count))
     #expect(micGot == micWant)
     #expect(compGot == compWant)
-    let mixWant = (0..<(total * 2)).map { min(1, max(-1, 0.5 * micWant[$0 / 2] + 0.5 * compWant[$0])) }
+    let mixWant: [Float] = (0..<(total * 2)).map { i in
+        let sample: Float = 0.5 * micWant[i / 2] + 0.5 * compWant[i]
+        return min(1, max(-1, sample))
+    }
     #expect(Mixer.mixToStereo(mono: [micGot], stereo: [compGot]) == mixWant)
 }
