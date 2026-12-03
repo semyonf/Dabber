@@ -266,3 +266,37 @@ private final class ThreadProbeApps: AppCatalog, @unchecked Sendable {
     m.tick()
     #expect(m.statusText == "Microphone missing — using the built-in mic")
 }
+
+private final class OnLog: @unchecked Sendable { var values: [Bool] = [] }
+
+@MainActor @Test func theSwitchIsSavedAndComesBackOnAfterARestart() {
+    let log = OnLog()
+    let first = FeedModel(
+        engine: FakeFeed(), catalog: Devices([airpods, dabberMic]), apps: Apps(), ownBundleID: nil,
+        saved: FeedSettings(micUID: "ap"), firstLaunch: { FeedSettings() }, persist: { _ in },
+        persistOn: { log.values.append($0) })
+    first.refresh()
+    first.setOn(true)
+    #expect(log.values == [true])
+
+    let feed = FakeFeed()
+    let next = FeedModel(
+        engine: feed, catalog: Devices([airpods, dabberMic]), apps: Apps(), ownBundleID: nil,
+        saved: FeedSettings(micUID: "ap"), firstLaunch: { FeedSettings() }, persist: { _ in },
+        wasOn: true)
+    next.refresh()
+    #expect(next.isOn)
+    #expect(feed.applied.count == 1)
+}
+
+@MainActor @Test func aSavedOnSwitchWaitsForTheDriver() {
+    let devices = Devices([airpods])
+    let m = FeedModel(
+        engine: FakeFeed(), catalog: devices, apps: Apps(), ownBundleID: nil,
+        saved: FeedSettings(micUID: "ap"), firstLaunch: { FeedSettings() }, persist: { _ in }, wasOn: true)
+    m.refresh()
+    #expect(!m.isOn)
+    devices.devices = [airpods, dabberMic]
+    m.refresh()
+    #expect(m.isOn)
+}

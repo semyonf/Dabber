@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         persistBackup: { UserDefaults.standard.set($0 ?? "", forKey: backupKey) })
 
     private static let feedKey = "virtualMic"
+    private static let feedOnKey = "virtualMicOn"
 
     @MainActor static let feed = FeedModel(
         engine: FeedEngine(), catalog: LiveDeviceCatalog(), apps: LiveAppCatalog(),
@@ -97,7 +98,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 (try? inputDevices())?.first { $0.uid == uid }
             })
         },
-        persist: { UserDefaults.standard.set($0.encoded(), forKey: feedKey) })
+        persist: { UserDefaults.standard.set($0.encoded(), forKey: feedKey) },
+        wasOn: UserDefaults.standard.bool(forKey: feedOnKey),
+        persistOn: { UserDefaults.standard.set($0, forKey: feedOnKey) })
 
     private var timer: Timer?
     @MainActor private static var ticks = 0

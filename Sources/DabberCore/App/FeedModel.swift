@@ -57,11 +57,15 @@ public final class FeedModel {
     private let apps: any AppCatalog
     private let ownBundleID: String?
     private let persist: @Sendable (FeedSettings) -> Void
+    private let persistOn: @Sendable (Bool) -> Void
+    // The switch was on when Dabber quit: turn it on again once the driver shows up.
+    private var restoreOn: Bool
     private var appsGeneration = 0
 
     public init(
         engine: any FeedControlling, catalog: any DeviceCatalog, apps: any AppCatalog, ownBundleID: String?,
-        saved: FeedSettings?, firstLaunch: () -> FeedSettings, persist: @escaping @Sendable (FeedSettings) -> Void
+        saved: FeedSettings?, firstLaunch: () -> FeedSettings, persist: @escaping @Sendable (FeedSettings) -> Void,
+        wasOn: Bool = false, persistOn: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
         self.engine = engine
         self.catalog = catalog
@@ -69,6 +73,8 @@ public final class FeedModel {
         self.ownBundleID = ownBundleID
         self.settings = saved ?? firstLaunch()
         self.persist = persist
+        self.persistOn = persistOn
+        self.restoreOn = wasOn
         if saved == nil { persist(settings) }
     }
 
@@ -125,6 +131,10 @@ public final class FeedModel {
         }
         micChoices = choices
         refreshApps()
+        if restoreOn, canTurnOn {
+            restoreOn = false
+            setOn(true)
+        }
     }
 
     @discardableResult
@@ -145,6 +155,8 @@ public final class FeedModel {
     public func setOn(_ on: Bool) {
         guard on != isOn, !on || canTurnOn else { return }
         isOn = on
+        restoreOn = false
+        persistOn(on)
         engine.apply(on ? config : nil)
     }
 
