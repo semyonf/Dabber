@@ -237,16 +237,15 @@ public final class TrackWriter: @unchecked Sendable {
 
     private func convert(endOfStream: Bool) {
         guard var seg = current else { return }
-        var fed = false
         var error: NSError?
         seg.output.frameLength = 0
-        let input = seg.input
+        let input = ConverterInput(seg.input)
         seg.converter.convert(to: seg.output, error: &error) { _, status in
             if endOfStream { status.pointee = .endOfStream; return nil }
-            if fed { status.pointee = .noDataNow; return nil }
-            fed = true
+            if input.fed { status.pointee = .noDataNow; return nil }
+            input.fed = true
             status.pointee = .haveData
-            return input
+            return input.buffer
         }
         let produced = seg.output.frameLength
         if produced > 0 {
@@ -285,5 +284,15 @@ public final class TrackWriter: @unchecked Sendable {
         records.append(done.record)
         notifySegments()
     }
+}
+
+/// What an AVAudioConverter input block reads and changes. Before the macOS 27 SDK the block is `@Sendable`, so it
+/// cannot capture a mutable `var` or a non-Sendable buffer; this class is unchecked because the converter calls the
+/// block only inside `convert(to:error:withInputFrom:)`, on the calling thread.
+private final class ConverterInput: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
+    var fed = false
+
+    init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
 }
 #endif

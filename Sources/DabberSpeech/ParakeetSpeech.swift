@@ -283,19 +283,20 @@ public final class ParakeetSpeech: @unchecked Sendable {
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("\(monoPrefix)\(UUID().uuidString).caf")
         do {
             let file = try AVAudioFile(forWriting: out, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            var readError: Error?
+            let source = DownmixSource(file: input, buffer: inBuf)
             while true {
                 var convError: NSError?
                 let status = converter.convert(to: outBuf, error: &convError) { _, inStatus in
+                    let inBuf = source.buffer, input = source.file
                     inBuf.frameLength = 0
                     if input.framePosition < input.length {
-                        do { try input.read(into: inBuf, frameCount: block) } catch { readError = error }
+                        do { try input.read(into: inBuf, frameCount: block) } catch { source.error = error }
                     }
-                    if readError != nil || inBuf.frameLength == 0 { inStatus.pointee = .endOfStream; return nil }
+                    if source.error != nil || inBuf.frameLength == 0 { inStatus.pointee = .endOfStream; return nil }
                     inStatus.pointee = .haveData
                     return inBuf
                 }
-                if let readError { throw readError }
+                if let readError = source.error { throw readError }
                 if status == .error { throw convError ?? fail }
                 if outBuf.frameLength > 0 { try file.write(from: outBuf) }
                 if status == .endOfStream { break }
@@ -321,4 +322,18 @@ func blocking<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) thr
     }
     done.wait()
     return try result!.get()
+}
+
+/// What an AVAudioConverter input block reads and changes. Before the macOS 27 SDK the block is `@Sendable`, so it
+/// cannot capture a mutable `var` or a non-Sendable buffer; this class is unchecked because the converter calls the
+/// block only inside `convert(to:error:withInputFrom:)`, on the calling thread.
+private final class DownmixSource: @unchecked Sendable {
+    let file: AVAudioFile
+    let buffer: AVAudioPCMBuffer
+    var error: Error?
+
+    init(file: AVAudioFile, buffer: AVAudioPCMBuffer) {
+        self.file = file
+        self.buffer = buffer
+    }
 }
