@@ -133,18 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Self.cleanMicsOn { LocalVqeModel.shared.prepare() }
         let pending = Finalizer.sessionFolders(root: work)
         Self.model.finishBeforeQuit(Task.detached(priority: .utility) {
-            ParakeetSpeech.removeStaleTempFiles()
-            let speech = Self.speech
-            let voices = Self.voices
-            if speech != nil, pending.contains(where: Finalizer.needsRecovery) {
-                await ParakeetSpeech.shared.waitIfCached(seconds: 60)
-            }
-            let failure = Delivery.recover(
-                pending, work: work, output: output, speech: speech, voices: voices, cleanMics: Self.cleanMicsOn,
-                micModel: LocalVqeModel.shared.model,
-                onError: { dir, error in Task { @MainActor in Self.model.recoveryFailed(dir, error) } },
-                onReport: { dir, report in Task { @MainActor in Self.model.recovered(dir, report) } })
-            await MainActor.run { Self.model.deliveryDone(failure: failure) }
+            await Self.recoverPending(pending, work: work, output: output)
         })
         Task { @MainActor in
             Self.model.refreshDevices()
@@ -177,6 +166,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in Self.feed.refreshApps() }
             })
         }
+    }
+
+    // Kept out of the Task.detached closure above: Swift 6.3 fails on that closure with "pattern that the
+    // region-based isolation checker does not understand how to check".
+    nonisolated private static func recoverPending(_ pending: [URL], work: URL, output: URL) async {
+        ParakeetSpeech.removeStaleTempFiles()
+        let speech = Self.speech
+        let voices = Self.voices
+        if speech != nil, pending.contains(where: { Finalizer.needsRecovery($0) }) {
+            await ParakeetSpeech.shared.waitIfCached(seconds: 60)
+        }
+        let failure = Delivery.recover(
+            pending, work: work, output: output, speech: speech, voices: voices, cleanMics: Self.cleanMicsOn,
+            micModel: LocalVqeModel.shared.model,
+            onError: { dir, error in Task { @MainActor in Self.model.recoveryFailed(dir, error) } },
+            onReport: { dir, report in Task { @MainActor in Self.model.recovered(dir, report) } })
+        await MainActor.run { Self.model.deliveryDone(failure: failure) }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
